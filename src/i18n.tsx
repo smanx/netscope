@@ -158,6 +158,8 @@ const dict: Record<Lang, Dict> = {
     allProcesses: "全部进程",
     noPowerData: "暂无资源数据",
     selectPowerHint: "选择左侧进程查看 CPU 与内存统计",
+    avgCores: "平均核心数",
+    avgMem: "平均内存",
   },
   en: {
     appTitle: "Application Network Activity",
@@ -314,6 +316,8 @@ const dict: Record<Lang, Dict> = {
     allProcesses: "All Processes",
     noPowerData: "No resource data",
     selectPowerHint: "Select a process to view CPU and memory stats",
+    avgCores: "Avg Cores",
+    avgMem: "Avg Memory",
   },
 };
 
@@ -472,6 +476,8 @@ export type Dict = {
   allProcesses: string;
   noPowerData: string;
   selectPowerHint: string;
+  avgCores: string;
+  avgMem: string;
 };
 
 type Ctx = { lang: Lang; setLang: (l: Lang) => void; t: Dict };

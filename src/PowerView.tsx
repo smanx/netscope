@@ -112,15 +112,24 @@ export default function PowerView({ hours }: { hours: number }) {
 
   useEffect(() => {
     let active = true;
-    const load = () => {
-      invoke<PowerStat[]>("get_power_processes")
+    if (hours === 24) {
+      // Live snapshot, refreshed every 2s.
+      const load = () => {
+        invoke<PowerStat[]>("get_power_processes")
+          .then((data) => { if (active) setStats(data); })
+          .catch(() => {});
+      };
+      load();
+      const timer = setInterval(load, 2000);
+      return () => { active = false; clearInterval(timer); };
+    } else {
+      // Historical aggregate for the selected range.
+      invoke<PowerStat[]>("get_power_totals_range", { hours })
         .then((data) => { if (active) setStats(data); })
         .catch(() => {});
-    };
-    load();
-    const timer = setInterval(load, 2000);
-    return () => { active = false; clearInterval(timer); };
-  }, []);
+      return () => { active = false; };
+    }
+  }, [hours]);
 
   useEffect(() => {
     if (selected === null) { setSeries([]); return; }
@@ -170,8 +179,8 @@ export default function PowerView({ hours }: { hours: number }) {
         <div className="sort-bar">
           {([
             ["integral", t.memIntegral],
-            ["cpuCores", t.cpuCores],
-            ["mem", t.memNow],
+            ["cpuCores", hours === 24 ? t.cpuCores : t.avgCores],
+            ["mem", hours === 24 ? t.memNow : t.avgMem],
             ["cpuTime", t.cpuTime],
             ["name", t.sortName],
           ] as [SortKey, string][]).map(([key, label]) => (
@@ -206,8 +215,8 @@ export default function PowerView({ hours }: { hours: number }) {
             </div>
             <div className="detail-stats">
               <div className="stat"><div className="stat-label">{t.cpuTime}</div><div className="stat-value">{(selectedStat.cpuTimeMs / 1000).toFixed(1)}s</div></div>
-              <div className="stat"><div className="stat-label">{t.cpuCores}</div><div className="stat-value up">{selectedStat.cpuCores.toFixed(2)}</div></div>
-              <div className="stat"><div className="stat-label">{t.memNow}</div><div className="stat-value down">{human(selectedStat.memBytes)}</div></div>
+              <div className="stat"><div className="stat-label">{hours === 24 ? t.cpuCores : t.avgCores}</div><div className="stat-value up">{selectedStat.cpuCores.toFixed(2)}</div></div>
+              <div className="stat"><div className="stat-label">{hours === 24 ? t.memNow : t.avgMem}</div><div className="stat-value down">{human(selectedStat.memBytes)}</div></div>
               <div className="stat"><div className="stat-label">{t.memIntegral}</div><div className="stat-value">{selectedStat.memIntegral.toFixed(0)} <span className="unit">{t.memIntegralUnit}</span></div></div>
             </div>
             <div className="metric-switch">

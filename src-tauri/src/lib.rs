@@ -193,6 +193,26 @@ fn get_connection_stats(state: State<'_, AppState>, pid: u32) -> serde_json::Val
     }
 }
 
+/// Resource totals for all processes within a time range (hours).
+#[tauri::command]
+fn get_power_totals_range(state: State<'_, AppState>, hours: i64) -> Vec<serde_json::Value> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let from = now - hours * 3600 * 1000;
+    match state.store.power_totals_range(from, now) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(pid, name, path, cpu, cores, mem, integral)| {
+                serde_json::json!({
+                    "pid": pid, "name": name, "path": path,
+                    "cpuTimeMs": cpu, "cpuCores": cores,
+                    "memBytes": mem as i64, "memIntegral": integral,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Snapshot of all processes' CPU/memory stats.
 #[tauri::command]
 fn get_power_processes() -> Vec<serde_json::Value> {
@@ -776,6 +796,7 @@ pub fn run() {
             get_process_series,
             get_db_info,
             get_power_processes,
+            get_power_totals_range,
             get_power_series,
             get_historical_processes,
             get_connection_history,

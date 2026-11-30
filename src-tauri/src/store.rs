@@ -394,6 +394,41 @@ impl Store {
         Ok(out)
     }
 
+    /// Aggregate power samples per PID within a time range.
+    /// Returns (pid, name, path, cpu_delta_ms, avg_cores, avg_mem, integral_delta).
+    pub fn power_totals_range(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<(u32, String, String, i64, f64, f64, f64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.pid, p.name, p.path,
+                        MAX(s.cpu_time_ms) - MIN(s.cpu_time_ms) AS cpu_delta,
+                        AVG(s.cpu_cores) AS avg_cores,
+                        AVG(s.mem_bytes) AS avg_mem,
+                        MAX(s.mem_integral) - MIN(s.mem_integral) AS integral_delta
+                 FROM power_sample s
+                 JOIN process p ON p.pid = s.pid
+                 WHERE s.ts >= ?1 AND s.ts <= ?2
+                 GROUP BY s.pid, p.name, p.path
+                 HAVING cpu_delta > 0 OR integral_delta > 0
+                 ORDER BY integral_delta DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![from_ms, to_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     /// Database statistics: sample count, first/last sample timestamps.
     pub fn stats(&self) -> Result<(i64, Option<i64>, Option<i64>), String> {
         let conn = self.conn.lock().unwrap();
