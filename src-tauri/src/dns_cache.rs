@@ -150,6 +150,49 @@ pub fn refresh(map: &std::sync::Mutex<std::collections::HashMap<String, (String,
     count
 }
 
+/// Load IP -> domain mappings from the Windows hosts file. This complements
+/// DNS cache recovery for names resolved via hosts (which never emit DNS ETW).
+pub fn refresh_hosts(map: &std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>) -> usize {
+    let hosts = std::path::PathBuf::from(
+        std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+    )
+    .join("System32\\drivers\\etc\\hosts");
+    let content = match std::fs::read_to_string(&hosts) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let now = crate::etw::now_ms();
+    let mut count = 0usize;
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let ip = match parts.next() {
+            Some(ip) => ip,
+            None => continue,
+        };
+        // Validate IP; skip localhost noise optionally but keep it (harmless).
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            continue;
+        }
+        for domain in parts {
+            if domain.is_empty() {
+                continue;
+            }
+            if let Ok(mut m) = map.lock() {
+                if !m.contains_key(ip) {
+                    m.insert(ip.to_string(), (domain.to_string(), now));
+                    count += 1;
+                }
+            }
+            break; // one domain per IP is enough
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

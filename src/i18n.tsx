@@ -136,6 +136,15 @@ const dict: Record<Lang, Dict> = {
     dbSpan: "时间跨度",
     dbPath: "文件路径",
     dbDays: (n: number) => `${n} 天`,
+    onlineProcesses: "在线进程",
+    historyProcesses: "历史进程",
+    connHistory: "历史连接",
+    liveConnections: "当前连接",
+    avgDuration: "平均时长",
+    maxDuration: "最长时长",
+    connCount: "连接数",
+    lastActive: "最后活跃",
+    noHistoryData: "暂无历史数据",
   },
   en: {
     appTitle: "Application Network Activity",
@@ -270,6 +279,15 @@ const dict: Record<Lang, Dict> = {
     dbSpan: "Time span",
     dbPath: "File path",
     dbDays: (n: number) => `${n} days`,
+    onlineProcesses: "Online",
+    historyProcesses: "History",
+    connHistory: "Connection History",
+    liveConnections: "Live Connections",
+    avgDuration: "Avg Duration",
+    maxDuration: "Max Duration",
+    connCount: "Connections",
+    lastActive: "Last Active",
+    noHistoryData: "No historical data",
   },
 };
 
@@ -406,6 +424,15 @@ export type Dict = {
   dbSpan: string;
   dbPath: string;
   dbDays: (n: number) => string;
+  onlineProcesses: string;
+  historyProcesses: string;
+  connHistory: string;
+  liveConnections: string;
+  avgDuration: string;
+  maxDuration: string;
+  connCount: string;
+  lastActive: string;
+  noHistoryData: string;
 };
 
 type Ctx = { lang: Lang; setLang: (l: Lang) => void; t: Dict };

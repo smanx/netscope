@@ -35,6 +35,8 @@ function App() {
   const [speed, setSpeed] = useState<{ up: number; down: number }>({ up: 0, down: 0 });
   const [procSpeeds, setProcSpeeds] = useState<Map<number, { up: number; down: number }>>(new Map());
   const [search, setSearch] = useState("");
+  const [procListMode, setProcListMode] = useState<"online" | "history">("online");
+  const [historyProcs, setHistoryProcs] = useState<Proc[]>([]);
   // Per-PID previous cumulative totals + last computed speed.
   const speedRef = useRef<Map<number, { tx: number; rx: number; ts: number }>>(new Map());
   const speedValuesRef = useRef<Map<number, { up: number; down: number }>>(new Map());
@@ -122,10 +124,23 @@ function App() {
     return () => { active = false; clearInterval(timer); };
   }, [hours]);
 
+  // Load all historical processes (including exited ones) when history mode.
+  useEffect(() => {
+    if (procListMode !== "history") return;
+    let active = true;
+    invoke<Proc[]>("get_historical_processes")
+      .then((data) => { if (active) setHistoryProcs(data); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [procListMode]);
+
   // Merge persisted DB totals into each process's live stats: on restart the
   // DB value survives while live resets to 0; while running the live value
   // advances between DB refreshes. Speed still uses the raw live values.
   const displayProcs = useMemo(() => {
+    if (procListMode === "history") {
+      return historyProcs.map((p) => ({ ...p, remotes: p.remotes ?? [] }));
+    }
     const db = new Map(rangeTotals.map((r) => [r.pid, r]));
     return procs.map((p) => {
       const r = db.get(p.pid);
@@ -135,7 +150,7 @@ function App() {
         ? { ...p, tx: Math.max(p.tx, r.up), rx: Math.max(p.rx, r.down) }
         : p;
     });
-  }, [procs, rangeTotals]);
+  }, [procs, rangeTotals, procListMode, historyProcs]);
 
   const totalTx = useMemo(() => displayProcs.reduce((a, p) => a + p.tx, 0), [displayProcs]);
   const totalRx = useMemo(() => displayProcs.reduce((a, p) => a + p.rx, 0), [displayProcs]);
@@ -214,6 +229,10 @@ function App() {
         {view === "detail" && (
           <aside className="sidebar">
             <div className="side-title">{t.processes(procs.length)}</div>
+            <div className="proc-mode-switch">
+              <button className={procListMode === "online" ? "active" : ""} onClick={() => setProcListMode("online")}>{t.onlineProcesses}</button>
+              <button className={procListMode === "history" ? "active" : ""} onClick={() => setProcListMode("history")}>{t.historyProcesses}</button>
+            </div>
             <div className="search-box">
               <input
                 type="text"
@@ -260,17 +279,23 @@ function App() {
                         : human(p.tx + p.rx)}
                     </span>
                     <span className="proc-speed">
-                      <span className="speed-up">↑{human(procSpeeds.get(p.pid)?.up ?? 0)}/s</span>
-                      <span className="speed-down">↓{human(procSpeeds.get(p.pid)?.down ?? 0)}/s</span>
+                      {procListMode === "history" ? (
+                        <span className="speed-last">{t.lastActive} {p.last_seen_ms ? new Date(p.last_seen_ms).toLocaleDateString() : "-"}</span>
+                      ) : (
+                        <>
+                          <span className="speed-up">↑{human(procSpeeds.get(p.pid)?.up ?? 0)}/s</span>
+                          <span className="speed-down">↓{human(procSpeeds.get(p.pid)?.down ?? 0)}/s</span>
+                        </>
+                      )}
                     </span>
                   </span>
                 </button>
               ))}
-              {procs.length > 0 && sortedProcs.length === 0 && (
+              {displayProcs.length > 0 && sortedProcs.length === 0 && (
                 <div className="empty">{t.noMatch}</div>
               )}
-              {procs.length === 0 && (
-                <div className="empty">{t.waiting}{!connected && ` (${t.connecting})`}</div>
+              {displayProcs.length === 0 && (
+                <div className="empty">{procListMode === "history" ? t.noHistoryData : t.waiting}{!connected && ` (${t.connecting})`}</div>
               )}
             </div>
           </aside>
@@ -307,7 +332,7 @@ function App() {
           {view === "detail" && <TrendView points={series} bucketMs={bucketMs} />}
 
           {view === "detail" && (
-            selectedProc ? <Detail proc={selectedProc} hours={hours} speed={procSpeeds.get(selectedProc.pid) ?? { up: 0, down: 0 }} /> : (
+            selectedProc ? <Detail proc={selectedProc} hours={hours} isHistory={procListMode === "history"} speed={procSpeeds.get(selectedProc.pid) ?? { up: 0, down: 0 }} /> : (
               <div className="hint">
                 {t.selectHint}
                 <div className="hint-sub">{t.dataSource}</div>
@@ -326,12 +351,15 @@ function App() {
 
 type ConnSortKey = "name" | "state" | "time" | "location" | "upload" | "download" | "total";
 
-function Detail({ proc, hours, speed }: { proc: Proc; hours: number; speed: { up: number; down: number } }) {
+function Detail({ proc, hours, isHistory, speed }: { proc: Proc; hours: number; isHistory: boolean; speed: { up: number; down: number } }) {
   const { t } = useI18n();
   const [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [procSeries, setProcSeries] = useState<TrafficPoint[]>([]);
   const [procBucket, setProcBucket] = useState<number>(5 * 60 * 1000);
+  const [connTab, setConnTab] = useState<"live" | "history">("live");
+  const [connHistory, setConnHistory] = useState<{ ip: string; port: number; started_at: number; ended_at: number | null; tx: number; rx: number; domain: string | null; location: string | null }[]>([]);
+  const [connStats, setConnStats] = useState<{ count: number; avgSec: number; maxSec: number }>({ count: 0, avgSec: 0, maxSec: 0 });
   const [connSort, setConnSort] = useState<{ key: ConnSortKey; asc: boolean }>({
     key: "total",
     asc: false,
@@ -456,6 +484,23 @@ function Detail({ proc, hours, speed }: { proc: Proc; hours: number; speed: { up
     return () => { active = false; };
   }, [proc.pid, hours]);
 
+  // Load connection history + duration stats for this process.
+  useEffect(() => {
+    let active = true;
+    invoke<{ ip: string; port: number; started_at: number; ended_at: number | null; tx: number; rx: number; domain: string | null; location: string | null }[]>("get_connection_history", { pid: proc.pid })
+      .then((data) => { if (active) setConnHistory(data); })
+      .catch(() => {});
+    invoke<{ count: number; avgSec: number; maxSec: number }>("get_connection_stats", { pid: proc.pid })
+      .then((data) => { if (active) setConnStats(data); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [proc.pid]);
+
+  // When viewing a historical process, default to the history tab.
+  useEffect(() => {
+    setConnTab(isHistory ? "history" : "live");
+  }, [isHistory, proc.pid]);
+
   const toggleBlock = async () => {
     if (!proc.path || busy) return;
     if (!blocked && !window.confirm(t.blockConfirm(proc.name))) return;
@@ -512,11 +557,22 @@ function Detail({ proc, hours, speed }: { proc: Proc; hours: number; speed: { up
           <div className="stat-label">{t.connections}</div>
           <div className="stat-value">{proc.remotes.length}</div>
         </div>
+        <div className="stat">
+          <div className="stat-label">{t.avgDuration}</div>
+          <div className="stat-value">{connStats.count > 0 ? formatDuration(0, connStats.avgSec * 1000) : "-"}</div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">{t.maxDuration}</div>
+          <div className="stat-value">{connStats.count > 0 ? formatDuration(0, connStats.maxSec * 1000) : "-"}</div>
+        </div>
       </div>
       <TrendView points={procSeries} bucketMs={procBucket} title={t.procTrend} />
       <div className="section-title">
         {t.connDetail}
-        <span className="sort-hint"> · {t.sortHint}</span>
+        <div className="conn-tab-switch">
+          <button className={connTab === "live" ? "active" : ""} onClick={() => setConnTab("live")}>{t.liveConnections}</button>
+          <button className={connTab === "history" ? "active" : ""} onClick={() => setConnTab("history")}>{t.connHistory}</button>
+        </div>
         <input
           className="conn-search"
           type="text"
@@ -536,7 +592,29 @@ function Detail({ proc, hours, speed }: { proc: Proc; hours: number; speed: { up
           <button className="conn-sort" onClick={() => clickSort("download")}>{t.colDown}{sortArrow("download")}</button>
           <button className="conn-sort" onClick={() => clickSort("total")}>{t.sortTotal}{sortArrow("total")}</button>
         </div>
-        {sortedRemotes.map((r, i) => (
+        {connTab === "history" ? (
+          connHistory.length === 0 ? (
+            <div className="empty">{t.noHistoryData}</div>
+          ) : (
+            connHistory.map((c, i) => (
+              <div className="conn-row" key={`hist-${c.ip}:${c.port}:${c.started_at}:${i}`}>
+                <span className="conn-ip">
+                  <div className="conn-domain">{c.domain ?? c.ip}</div>
+                  <div className="conn-addr">{c.domain ? `${c.ip}:${c.port}` : `:${c.port}`}</div>
+                </span>
+                <span className="conn-state inactive" title={t.stClosed}><i className="conn-state-dot" /></span>
+                <span className="conn-time" title={`${formatTime(c.started_at)} → ${c.ended_at ? formatTime(c.ended_at) : "-"}`}>
+                  {formatTime(c.started_at)}
+                  <div className="conn-duration">{c.ended_at ? formatDuration(c.started_at, c.ended_at) : "-"}</div>
+                </span>
+                <span className="conn-loc" title={c.location ?? ""}>{c.location ? shortLoc(c.location) : "-"}</span>
+                <span className="up">{human(c.tx)}</span>
+                <span className="down">{human(c.rx)}</span>
+                <span className="conn-total">{human(c.tx + c.rx)}</span>
+              </div>
+            ))
+          )
+        ) : sortedRemotes.map((r, i) => (
           <div className="conn-row" key={`${r.ip}:${r.port}:${i}`}>
             <span className="conn-ip">
               <div className="conn-domain">{r.domain ?? r.ip}</div>
@@ -566,8 +644,8 @@ function Detail({ proc, hours, speed }: { proc: Proc; hours: number; speed: { up
             <span className="conn-total">{human(r.tx + r.rx)}</span>
           </div>
         ))}
-        {proc.remotes.length > 0 && sortedRemotes.length === 0 && <div className="empty">{t.noMatch}</div>}
-        {proc.remotes.length === 0 && <div className="empty">{t.noConn}</div>}
+        {connTab === "live" && proc.remotes.length > 0 && sortedRemotes.length === 0 && <div className="empty">{t.noMatch}</div>}
+        {connTab === "live" && proc.remotes.length === 0 && <div className="empty">{t.noConn}</div>}
       </div>
     </div>
   );

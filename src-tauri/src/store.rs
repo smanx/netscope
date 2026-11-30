@@ -96,9 +96,11 @@ impl Store {
             .map_err(|e| e.to_string())?;
         }
 
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        let _ = store.ensure_connection_index();
+        Ok(store)
     }
 
     pub fn upsert_process(&self, pid: u32, name: &str, path: &str, seen: i64) -> Result<(), String> {
@@ -223,6 +225,107 @@ impl Store {
         let rows = stmt
             .query_map(params![from_ms, to_ms], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Upsert a connection snapshot. The key includes started_at (= first_seen)
+    /// so repeated snapshots of the same connection update one row.
+    pub fn upsert_connection(
+        &self,
+        pid: u32,
+        protocol: i64,
+        remote_ip: &str,
+        remote_port: u16,
+        started_at: i64,
+        ended_at: Option<i64>,
+        up: i64,
+        down: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO connection (pid, protocol, remote_ip, remote_port, started_at, ended_at, bytes_up, bytes_down)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(pid, remote_ip, remote_port, started_at) DO UPDATE SET ended_at=excluded.ended_at, bytes_up=excluded.bytes_up, bytes_down=excluded.bytes_down",
+            params![pid as i64, protocol, remote_ip, remote_port as i64, started_at, ended_at, up, down],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Need a unique index for the upsert conflict target. Created here so old
+    /// DBs get it too.
+    pub fn ensure_connection_index(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_conn_unique
+             ON connection(pid, remote_ip, remote_port, started_at);",
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Historical connections for a PID, newest first.
+    /// Returns (ip, port, started_at, ended_at, up, down).
+    pub fn connections_for_pid(&self, pid: u32, limit: i64) -> Result<Vec<(String, i64, i64, Option<i64>, i64, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT remote_ip, remote_port, started_at, ended_at, bytes_up, bytes_down
+                 FROM connection WHERE pid = ?1
+                 ORDER BY started_at DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![pid as i64, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Connection duration stats for a PID: count, avg seconds, max seconds.
+    pub fn connection_stats(&self, pid: u32) -> Result<(i64, f64, f64), String> {
+        let conn = self.conn.lock().unwrap();
+        let (count, avg_ms, max_ms): (i64, Option<f64>, Option<f64>) = conn
+            .query_row(
+                "SELECT COUNT(*), AVG(ended_at - started_at), MAX(ended_at - started_at)
+                 FROM connection
+                 WHERE pid = ?1 AND ended_at IS NOT NULL AND ended_at > started_at",
+                params![pid as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((count, avg_ms.unwrap_or(0.0) / 1000.0, max_ms.unwrap_or(0.0) / 1000.0))
+    }
+
+    /// All historical processes from the process table, with traffic totals.
+    /// Returns (pid, name, path, up, down, last_seen).
+    pub fn historical_processes(&self) -> Result<Vec<(u32, String, String, i64, i64, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.pid, p.name, p.path,
+                        COALESCE(SUM(s.bytes_up_delta),0) AS up,
+                        COALESCE(SUM(s.bytes_down_delta),0) AS down,
+                        p.last_seen
+                 FROM process p
+                 LEFT JOIN traffic_sample s ON s.pid = p.pid
+                 GROUP BY p.pid, p.name, p.path
+                 ORDER BY (up + down) DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();

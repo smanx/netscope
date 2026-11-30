@@ -143,6 +143,55 @@ fn get_process_series(state: State<'_, AppState>, pid: u32, hours: i64) -> serde
     serde_json::json!({ "points": points, "bucketMs": bucket_ms })
 }
 
+/// All historical processes (including exited ones) with traffic totals.
+#[tauri::command]
+fn get_historical_processes(state: State<'_, AppState>) -> Vec<serde_json::Value> {
+    match state.store.historical_processes() {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(pid, name, path, up, down, last_seen)| {
+                serde_json::json!({
+                    "pid": pid, "name": name, "path": path,
+                    "tx": up, "rx": down, "last_seen_ms": last_seen,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Historical connections for a process (including closed ones).
+#[tauri::command]
+fn get_connection_history(state: State<'_, AppState>, pid: u32) -> Vec<serde_json::Value> {
+    match state.store.connections_for_pid(pid, 500) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(ip, port, started, ended, up, down)| {
+                let domain = etw::lookup_domain(&ip);
+                let location = crate::geo::lookup(&ip).map(|(c, city)| {
+                    if city.is_empty() || c == city { c } else { format!("{} {}", c, city) }
+                });
+                serde_json::json!({
+                    "ip": ip, "port": port,
+                    "started_at": started, "ended_at": ended,
+                    "tx": up, "rx": down,
+                    "domain": domain, "location": location,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Connection duration stats for a process: count, avg seconds, max seconds.
+#[tauri::command]
+fn get_connection_stats(state: State<'_, AppState>, pid: u32) -> serde_json::Value {
+    match state.store.connection_stats(pid) {
+        Ok((count, avg, max)) => serde_json::json!({ "count": count, "avgSec": avg, "maxSec": max }),
+        Err(_) => serde_json::json!({ "count": 0, "avgSec": 0, "maxSec": 0 }),
+    }
+}
+
 /// Database file info: path, size on disk, sample count and time span.
 #[tauri::command]
 fn get_db_info(app: tauri::AppHandle, state: State<'_, AppState>) -> serde_json::Value {
@@ -602,6 +651,7 @@ pub fn run() {
 
             // Recover domain names from the OS DNS resolver cache at startup.
             dns_cache::refresh(&etw::dns_map());
+            dns_cache::refresh_hosts(&etw::dns_map());
 
             // Background ticker: emit realtime process list + persist samples
             let resolver_for_tick = Arc::new(ProcResolver::new());
@@ -616,6 +666,7 @@ pub fn run() {
                     // Refresh DNS cache every 30s to recover cached resolutions.
                     if ticks % 15 == 1 {
                         dns_cache::refresh(&etw::dns_map());
+                        dns_cache::refresh_hosts(&etw::dns_map());
                     }
                     // Purge expired samples once per hour (1800 ticks).
                     if ticks % 1800 == 0 {
@@ -642,6 +693,24 @@ pub fn run() {
                                 let _ = st.store.add_sample(now, v.pid, up, down);
                             }
                             last_tx.insert(v.pid, (v.tx, v.rx));
+
+                            // Persist connection snapshots every 10s for history.
+                            if ticks % 5 == 0 {
+                                let _ = st.store.upsert_process(v.pid, &v.name, &v.path, now);
+                                for r in &v.remotes {
+                                    let ended = if r.state == "closed" {
+                                        Some(r.last_seen_ms as i64)
+                                    } else {
+                                        None
+                                    };
+                                    let proto = if r.state == "udp" { 1 } else { 0 };
+                                    let _ = st.store.upsert_connection(
+                                        v.pid, proto, &r.ip, r.port,
+                                        r.first_seen_ms as i64, ended,
+                                        r.tx as i64, r.rx as i64,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -656,6 +725,9 @@ pub fn run() {
             get_traffic_series,
             get_process_series,
             get_db_info,
+            get_historical_processes,
+            get_connection_history,
+            get_connection_stats,
             get_retention_days,
             set_retention_days,
             get_totals_range,
