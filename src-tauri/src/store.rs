@@ -232,6 +232,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Database statistics: sample count, first/last sample timestamps.
+    pub fn stats(&self) -> Result<(i64, Option<i64>, Option<i64>), String> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM traffic_sample", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let first: Option<i64> = conn.query_row("SELECT MIN(ts) FROM traffic_sample", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let last: Option<i64> = conn.query_row("SELECT MAX(ts) FROM traffic_sample", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok((count, first, last))
+    }
+
     pub fn purge_before(&self, ts_ms: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM traffic_sample WHERE ts < ?1", params![ts_ms])

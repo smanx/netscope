@@ -19,6 +19,15 @@ type GeoInfo = {
 
 type BlockRule = { path: string; rule_name: string; blocked: boolean };
 
+type DbInfo = {
+  path: string;
+  size: number;
+  walSize: number;
+  samples: number;
+  firstTs: number | null;
+  lastTs: number | null;
+};
+
 /** Structured message so it re-translates when the language changes. */
 type Msg =
   | { kind: "installing" }
@@ -73,6 +82,7 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
   const [retention, setRetention] = useState<number>(0);
   const [retentionInput, setRetentionInput] = useState("0");
   const [retentionMsg, setRetentionMsg] = useState("");
+  const [dbInfo, setDbInfo] = useState<DbInfo | null>(null);
 
   const refresh = useCallback(() => {
     invoke<GeoInfo>("get_geo_info")
@@ -80,6 +90,9 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
       .catch((e) => setMsg({ kind: "error", detail: String(e) }));
     invoke<BlockRule[]>("list_blocked")
       .then(setBlockRules)
+      .catch(() => {});
+    invoke<DbInfo>("get_db_info")
+      .then(setDbInfo)
       .catch(() => {});
   }, []);
 
@@ -330,6 +343,41 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
             </div>
           </div>
           {retentionMsg && <div className="settings-msg">✓ {retentionMsg}</div>}
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h2>{t.dbSection}</h2>
+        <div className="settings-card">
+          {dbInfo ? (
+            <>
+              <div className="settings-row">
+                <span className="settings-label">{t.dbSize}</span>
+                <span className="settings-ok">
+                  {human(dbInfo.size + dbInfo.walSize)}
+                  {dbInfo.walSize > 0 && ` (WAL ${human(dbInfo.walSize)})`}
+                </span>
+              </div>
+              <div className="settings-row">
+                <span className="settings-label">{t.dbSamples}</span>
+                <span className="settings-ok">{dbInfo.samples.toLocaleString()}</span>
+              </div>
+              <div className="settings-row">
+                <span className="settings-label">{t.dbSpan}</span>
+                <span className="settings-ok">
+                  {dbInfo.firstTs && dbInfo.lastTs
+                    ? t.dbDays(Math.max(1, Math.round((dbInfo.lastTs - dbInfo.firstTs) / 86400000)))
+                    : "-"}
+                </span>
+              </div>
+              <div className="settings-row">
+                <span className="settings-label">{t.dbPath}</span>
+                <span className="settings-path">{dbInfo.path}</span>
+              </div>
+            </>
+          ) : (
+            <div className="settings-muted">-</div>
+          )}
         </div>
       </div>
     </div>

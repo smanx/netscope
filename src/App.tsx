@@ -101,30 +101,40 @@ function App() {
     };
   }, []);
 
-  // Load historical aggregate data when the time range changes.
+  // Load historical aggregate data when the time range changes. Also refresh
+  // periodically so "today" totals keep advancing from the database.
   useEffect(() => {
     let active = true;
-    invoke<{ points: TrafficPoint[]; bucketMs: number }>("get_traffic_series", { hours })
-      .then((data) => {
-        if (!active) return;
-        setSeries(data.points);
-        setBucketMs(data.bucketMs);
-      })
-      .catch(() => {});
-    invoke<{ pid: number; name: string; up: number; down: number }[]>("get_totals_range", { hours })
-      .then((data) => { if (active) setRangeTotals(data); })
-      .catch(() => {});
-    return () => { active = false; };
+    const load = () => {
+      invoke<{ points: TrafficPoint[]; bucketMs: number }>("get_traffic_series", { hours })
+        .then((data) => {
+          if (!active) return;
+          setSeries(data.points);
+          setBucketMs(data.bucketMs);
+        })
+        .catch(() => {});
+      invoke<{ pid: number; name: string; up: number; down: number }[]>("get_totals_range", { hours })
+        .then((data) => { if (active) setRangeTotals(data); })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 10000);
+    return () => { active = false; clearInterval(timer); };
   }, [hours]);
 
-  const totalTx = useMemo(
-    () => (hours === 24 ? procs.reduce((a, p) => a + p.tx, 0) : rangeTotals.reduce((a, p) => a + p.up, 0)),
-    [procs, rangeTotals, hours],
-  );
-  const totalRx = useMemo(
-    () => (hours === 24 ? procs.reduce((a, p) => a + p.rx, 0) : rangeTotals.reduce((a, p) => a + p.down, 0)),
-    [procs, rangeTotals, hours],
-  );
+  // Use the larger of (persisted DB totals, live ETW totals): on restart the
+  // DB value survives while live resets to 0; while running the live value
+  // advances between DB refreshes. Neither view appears to "clear".
+  const totalTx = useMemo(() => {
+    const live = procs.reduce((a, p) => a + p.tx, 0);
+    const db = rangeTotals.reduce((a, p) => a + p.up, 0);
+    return Math.max(live, db);
+  }, [procs, rangeTotals]);
+  const totalRx = useMemo(() => {
+    const live = procs.reduce((a, p) => a + p.rx, 0);
+    const db = rangeTotals.reduce((a, p) => a + p.down, 0);
+    return Math.max(live, db);
+  }, [procs, rangeTotals]);
   const selectedProc = procs.find((p) => p.pid === selected) ?? null;
   const connCount = useMemo(() => procs.reduce((a, p) => a + p.remotes.length, 0), [procs]);
 

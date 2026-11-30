@@ -130,6 +130,12 @@ const dict: Record<Lang, Dict> = {
     retentionSet: "设置",
     retentionSaved: "已保存",
     retentionDaysUnit: "天",
+    dbSection: "数据库",
+    dbSize: "文件大小",
+    dbSamples: "流量记录数",
+    dbSpan: "时间跨度",
+    dbPath: "文件路径",
+    dbDays: (n: number) => `${n} 天`,
   },
   en: {
     appTitle: "Application Network Activity",
@@ -258,6 +264,12 @@ const dict: Record<Lang, Dict> = {
     retentionSet: "Apply",
     retentionSaved: "Saved",
     retentionDaysUnit: "days",
+    dbSection: "Database",
+    dbSize: "File size",
+    dbSamples: "Traffic records",
+    dbSpan: "Time span",
+    dbPath: "File path",
+    dbDays: (n: number) => `${n} days`,
   },
 };
 
@@ -388,6 +400,12 @@ export type Dict = {
   retentionSet: string;
   retentionSaved: string;
   retentionDaysUnit: string;
+  dbSection: string;
+  dbSize: string;
+  dbSamples: string;
+  dbSpan: string;
+  dbPath: string;
+  dbDays: (n: number) => string;
 };
 
 type Ctx = { lang: Lang; setLang: (l: Lang) => void; t: Dict };

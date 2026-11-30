@@ -143,6 +143,29 @@ fn get_process_series(state: State<'_, AppState>, pid: u32, hours: i64) -> serde
     serde_json::json!({ "points": points, "bucketMs": bucket_ms })
 }
 
+/// Database file info: path, size on disk, sample count and time span.
+#[tauri::command]
+fn get_db_info(app: tauri::AppHandle, state: State<'_, AppState>) -> serde_json::Value {
+    let data_dir = app.path().app_data_dir().ok();
+    let path = data_dir.as_ref().map(|d| d.join("netscope.db"));
+    let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    // Include the WAL file (uncommitted-to-main but valid data).
+    let wal_size = path.as_ref()
+        .map(|p| p.with_extension("db-wal"))
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let (samples, first, last) = state.store.stats().unwrap_or((0, None, None));
+    serde_json::json!({
+        "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "size": size,
+        "walSize": wal_size,
+        "samples": samples,
+        "firstTs": first,
+        "lastTs": last,
+    })
+}
+
 /// Get current data retention days (0 = forever).
 #[tauri::command]
 fn get_retention_days() -> i64 {
@@ -632,6 +655,7 @@ pub fn run() {
             get_totals,
             get_traffic_series,
             get_process_series,
+            get_db_info,
             get_retention_days,
             set_retention_days,
             get_totals_range,
