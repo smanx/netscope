@@ -121,6 +121,19 @@ netscope/
 
 ### UI 优化
 - [x] 右键禁用浏览器默认菜单（`index.html` + `main.tsx` 全局 `contextmenu` 拦截）
+
+## 第五轮迭代：资源统计页面（全部完成）
+
+新页面"资源统计"（顶部导航第 4 个 tab），统计所有进程的 CPU/内存资源占用。**不含能耗估算**——用户态无驱动无法精确测单进程功耗，因此按约定移除。
+
+- [x] **采集指标**（`power.rs`，每 2 秒采样所有进程，无需驱动/管理员）：
+  - CPU 总时长：`GetProcessTimes` kernel+user 累计（100ns 精度，自进程启动）
+  - 当前核心数：两次采样 CPU 时间差 ÷ 真实间隔 ÷ 1e7（等效核心数）
+  - 当前内存：`GetProcessMemoryInfo` WorkingSetSize
+  - 内存占用积分：梯形法 `(上次内存+本次内存)/2 × 间隔`，单位 MB·秒
+- [x] **持久化**：SQLite `power_sample` 表（ts/pid/cpu_time_ms/cpu_cores/mem_bytes/mem_integral），随数据保留策略一起清理；实测一次运行 4.3 万条 / 397 进程
+- [x] **前端页面**（`PowerView.tsx`）：进程列表（按内存积分/核心数/内存/CPU时长排序）+ 详情面板（三项统计卡）+ 三条曲线（CPU核心数/内存/内存积分）可切换，曲线走数据库、重启后保留
+- [x] 中英文文案、暗/浅主题适配
 - [x] **设置页显示数据库信息**：文件大小(含 WAL)、流量记录数、时间跨度、文件路径（`get_db_info` + SQLite 统计）
 
 ## 安装包

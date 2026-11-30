@@ -49,6 +49,17 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_conn_pid_time ON connection(pid, started_at);
 
+            CREATE TABLE IF NOT EXISTS power_sample (
+              ts INTEGER NOT NULL,
+              pid INTEGER NOT NULL,
+              cpu_time_ms INTEGER NOT NULL,
+              cpu_cores REAL NOT NULL,
+              mem_bytes INTEGER NOT NULL,
+              mem_integral REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_power_pid_ts ON power_sample(pid, ts);
+            CREATE INDEX IF NOT EXISTS idx_power_ts ON power_sample(ts);
+
             CREATE TABLE IF NOT EXISTS dns_map (
               ip TEXT PRIMARY KEY,
               domain TEXT NOT NULL,
@@ -335,6 +346,54 @@ impl Store {
         Ok(out)
     }
 
+    /// Persist one power sample row.
+    pub fn add_power_sample(
+        &self,
+        ts: i64,
+        pid: u32,
+        cpu_time_ms: i64,
+        cpu_cores: f64,
+        mem_bytes: i64,
+        mem_integral: f64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO power_sample (ts, pid, cpu_time_ms, cpu_cores, mem_bytes, mem_integral)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ts, pid as i64, cpu_time_ms, cpu_cores, mem_bytes, mem_integral],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Aggregate power samples for a PID into time buckets.
+    /// Returns Vec<(bucket_ts, avg_cores, avg_mem_bytes, max_integral)>.
+    pub fn power_series(&self, pid: u32, since_ms: i64, bucket_ms: i64) -> Result<Vec<(i64, f64, f64, f64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT (ts / ?3) * ?3 AS bucket,
+                        AVG(cpu_cores) AS cores,
+                        AVG(mem_bytes) AS mem,
+                        MAX(mem_integral) AS integral
+                 FROM power_sample
+                 WHERE ts >= ?1 AND pid = ?2
+                 GROUP BY bucket
+                 ORDER BY bucket",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms, pid as i64, bucket_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     /// Database statistics: sample count, first/last sample timestamps.
     pub fn stats(&self) -> Result<(i64, Option<i64>, Option<i64>), String> {
         let conn = self.conn.lock().unwrap();
@@ -350,6 +409,8 @@ impl Store {
     pub fn purge_before(&self, ts_ms: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM traffic_sample WHERE ts < ?1", params![ts_ms])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM power_sample WHERE ts < ?1", params![ts_ms])
             .map_err(|e| e.to_string())?;
         Ok(())
     }

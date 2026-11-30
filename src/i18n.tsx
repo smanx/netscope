@@ -145,6 +145,19 @@ const dict: Record<Lang, Dict> = {
     connCount: "连接数",
     lastActive: "最后活跃",
     noHistoryData: "暂无历史数据",
+    tabPower: "资源统计",
+    powerTitle: "进程资源占用",
+    cpuTime: "CPU 总时长",
+    cpuCores: "当前核心数",
+    memNow: "当前内存",
+    memIntegral: "内存占用积分",
+    memIntegralUnit: "MB·秒",
+    coresChart: "CPU 核心数曲线",
+    memChart: "内存曲线",
+    integralChart: "内存积分曲线",
+    allProcesses: "全部进程",
+    noPowerData: "暂无资源数据",
+    selectPowerHint: "选择左侧进程查看 CPU 与内存统计",
   },
   en: {
     appTitle: "Application Network Activity",
@@ -288,6 +301,19 @@ const dict: Record<Lang, Dict> = {
     connCount: "Connections",
     lastActive: "Last Active",
     noHistoryData: "No historical data",
+    tabPower: "Resources",
+    powerTitle: "Process Resource Usage",
+    cpuTime: "CPU Total Time",
+    cpuCores: "Current Cores",
+    memNow: "Current Memory",
+    memIntegral: "Memory Integral",
+    memIntegralUnit: "MB·s",
+    coresChart: "CPU Cores Curve",
+    memChart: "Memory Curve",
+    integralChart: "Memory Integral Curve",
+    allProcesses: "All Processes",
+    noPowerData: "No resource data",
+    selectPowerHint: "Select a process to view CPU and memory stats",
   },
 };
 
@@ -433,6 +459,19 @@ export type Dict = {
   connCount: string;
   lastActive: string;
   noHistoryData: string;
+  tabPower: string;
+  powerTitle: string;
+  cpuTime: string;
+  cpuCores: string;
+  memNow: string;
+  memIntegral: string;
+  memIntegralUnit: string;
+  coresChart: string;
+  memChart: string;
+  integralChart: string;
+  allProcesses: string;
+  noPowerData: string;
+  selectPowerHint: string;
 };
 
 type Ctx = { lang: Lang; setLang: (l: Lang) => void; t: Dict };

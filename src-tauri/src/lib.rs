@@ -4,6 +4,7 @@ pub mod firewall;
 pub mod geo;
 pub mod geo_coords;
 pub mod icon;
+pub mod power;
 pub mod process;
 pub mod store;
 pub mod titlebar;
@@ -190,6 +191,38 @@ fn get_connection_stats(state: State<'_, AppState>, pid: u32) -> serde_json::Val
         Ok((count, avg, max)) => serde_json::json!({ "count": count, "avgSec": avg, "maxSec": max }),
         Err(_) => serde_json::json!({ "count": 0, "avgSec": 0, "maxSec": 0 }),
     }
+}
+
+/// Snapshot of all processes' CPU/memory stats.
+#[tauri::command]
+fn get_power_processes() -> Vec<serde_json::Value> {
+    power::snapshot()
+        .into_iter()
+        .map(|p| serde_json::json!({
+            "pid": p.pid, "name": p.name, "path": p.path,
+            "cpuTimeMs": p.cpu_time_ms, "cpuCores": p.cpu_cores,
+            "memBytes": p.mem_bytes, "memIntegral": p.mem_integral,
+            "firstSeenMs": p.first_seen_ms, "lastSeenMs": p.last_seen_ms,
+        }))
+        .collect()
+}
+
+/// Power (resource) time series for one process in the given range (hours).
+#[tauri::command]
+fn get_power_series(state: State<'_, AppState>, pid: u32, hours: i64) -> serde_json::Value {
+    let now = chrono::Utc::now().timestamp_millis();
+    let from = now - hours * 3600 * 1000;
+    let bucket = bucket_width(hours);
+    let points = match state.store.power_series(pid, from, bucket) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(t, cores, mem, integral)| {
+                serde_json::json!({ "t": t, "cores": cores, "mem": mem, "integral": integral })
+            })
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    serde_json::json!({ "points": points, "bucketMs": bucket })
 }
 
 /// Database file info: path, size on disk, sample count and time span.
@@ -649,6 +682,9 @@ pub fn run() {
                 eprintln!("[netscope] failed to start ETW: {}", e);
             }
 
+            // Initial CPU/memory sample so the resource view is populated.
+            power::sample_all();
+
             // Recover domain names from the OS DNS resolver cache at startup.
             dns_cache::refresh(&etw::dns_map());
             dns_cache::refresh_hosts(&etw::dns_map());
@@ -663,6 +699,20 @@ pub fn run() {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                     ticks += 1;
+
+                    // Sample per-process CPU/memory and persist power samples.
+                    power::sample_all();
+                    if let Some(st) = handle.try_state::<AppState>() {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        for p in power::snapshot() {
+                            let _ = st.store.upsert_process(p.pid, &p.name, &p.path, now);
+                            let _ = st.store.add_power_sample(
+                                now, p.pid, p.cpu_time_ms as i64,
+                                p.cpu_cores, p.mem_bytes as i64, p.mem_integral,
+                            );
+                        }
+                    }
+
                     // Refresh DNS cache every 30s to recover cached resolutions.
                     if ticks % 15 == 1 {
                         dns_cache::refresh(&etw::dns_map());
@@ -725,6 +775,8 @@ pub fn run() {
             get_traffic_series,
             get_process_series,
             get_db_info,
+            get_power_processes,
+            get_power_series,
             get_historical_processes,
             get_connection_history,
             get_connection_stats,

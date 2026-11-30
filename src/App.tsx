@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import SankeyView from "./SankeyView";
 import MapView from "./MapView";
 import SettingsView from "./SettingsView";
+import PowerView from "./PowerView";
 import TrendView, { type TrafficPoint } from "./TrendView";
 import ProcIcon from "./ProcIcon";
 import { useI18n } from "./i18n";
@@ -11,7 +12,7 @@ import { useTheme } from "./theme";
 import type { Proc, EtwStatus } from "./types";
 import { human, shortLoc } from "./types";
 
-type View = "detail" | "sankey" | "map" | "settings";
+type View = "detail" | "sankey" | "map" | "power" | "settings";
 type SortKey = "name" | "traffic" | "download" | "upload" | "total";
 
 function App() {
@@ -194,6 +195,7 @@ function App() {
           <button className={view === "detail" ? "active" : ""} onClick={() => setView("detail")}>{t.tabDetail}</button>
           <button className={view === "sankey" ? "active" : ""} onClick={() => setView("sankey")}>{t.tabSankey}</button>
           <button className={view === "map" ? "active" : ""} onClick={() => setView("map")}>{t.tabMap}</button>
+          <button className={view === "power" ? "active" : ""} onClick={() => setView("power")}>{t.tabPower}</button>
         </nav>
         <div className="lang-switch" title={t.langLabel}>
           <button className={lang === "zh" ? "active" : ""} onClick={() => setLang("zh")}>{t.zhName}</button>
@@ -224,6 +226,8 @@ function App() {
       <div className="content">
         {view === "settings" ? (
           <SettingsView onBack={() => setView("detail")} />
+        ) : view === "power" ? (
+          <PowerView hours={hours} />
         ) : (
         <>
         {view === "detail" && (
