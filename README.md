@@ -1,0 +1,137 @@
+# NetScope — Windows 应用网络行为分析
+
+个人项目：分析 Windows 上每个进程连接了哪些服务器、多少连接、传输多少数据。
+
+## 技术路线（已确定）
+
+- **采集**：`Microsoft-Windows-Kernel-Network` ETW Provider（与资源监视器同源），**用户态消费，无需自研内核驱动、无需购买签名证书**，字节级精确。
+- **域名**：后续接入 `Microsoft-Windows-DNS-Client` ETW（事件 3008）+ 可选 NDIS SNI 解析。
+- **归属地**：后续接入离线 GeoIP（GeoLite2 City）。
+- **阻断**：后续接入 Windows Firewall（netsh / COM），用户态即可，无需驱动。
+- **前端**：Tauri 2 + React + TypeScript + ECharts。
+- **存储**：SQLite（rusqlite），明细 + 小时/天汇总。
+
+## 目录结构
+
+```
+netscope/
+├── src/                 # 前端 (React + TS)
+│   ├── App.tsx          # 主界面：进程列表 + 详情面板
+│   └── styles.css       # 暗色主题
+├── src-tauri/           # Rust 后端
+│   ├── src/
+│   │   ├── etw.rs       # Kernel-Network ETW 采集
+│   │   ├── process.rs   # PID → 进程名/路径
+│   │   ├── store.rs     # SQLite 存储
+│   │   └── lib.rs       # Tauri 命令 + 实时推送
+│   ├── tauri.conf.json
+│   └── Cargo.toml
+├── collector/           # 早期 PoC（独立 ETW 验证程序）
+│   └── src/etw.rs       # 最小采集器，已验证精度
+├── package.json
+└── README.md
+```
+
+## 运行状态
+
+- [x] PoC 验证：ETW 采集精度对账通过（curl 下载 64KB，捕获 68.65KB 含协议开销）
+- [x] 前端：暗色主题、进程列表、详情面板（事件推送 + 2s 轮询兜底）
+- [x] Rust 后端：ETW 采集 + 进程名解析 + SQLite + Tauri IPC
+- [x] 编译通过（Release 构建成功）
+- [x] 端到端联调：自动 UAC 提权 → 采集 → 实时显示 → SQLite 落库，全部验证通过
+- [x] DNS 域名关联（DNS-Client ETW 事件 3008，VERBOSE 级别 + 16 字节字段偏移）
+- [x] GeoIP 归属地（**ip2region v4 xdb** 离线库，11MB，国内精确到城市+ISP）
+  - 实测正确：223.5.5.5→中国–浙江省–杭州市、36.152.44.95→中国–江苏省–南京市、8.8.8.8→United States–California–Mountain View Google LLC
+  - 之前用的 qqwry.dat 解析有 bug（部分 IP 错成德国/爱尔兰等），已完全替换为 ip2region 并自写正确的 xdb 解析器
+- [x] 界面截图验证：`edge.microsoft.com → 美国–俄亥俄州`、`i1.hdslb.com → 中国–北京` 等域名+归属地正确显示
+- [x] 流量流向三列节点图（进程 → IP 分组圈 → 归属地）
+  - 中间列**按归属地分组**：同一归属地的所有 IP 收进一个圆角圈，圈与右侧归属地一一对应、水平对齐、直线连接（不弯曲）
+  - 进程到每个组用贝塞尔曲线连接；圈内 IP 按流量排序，超过 8 个显示 +N
+  - 部分阈值/截断逻辑：组数按可用高度自适应（多的按流量优先）
+  - 点击左侧进程切换并高亮，右侧详情面板显示流量、服务器连接、归属地分布
+- [x] 连接地图（ECharts 中国地图 + 城市坐标散点，内置 150+ 城市经纬度表）
+- [x] 视图切换：应用详情 / 流量流向 / 连接地图
+- [x] 中英文切换（顶部导航旁"中文 | EN"，选择持久化到 localStorage）
+- [x] 默认窗口物理尺寸 1200×800，**运行时动态适配 DPI 缩放**
+  - 应用启动时读取主显示器 `scale_factor`，计算 `logical = physical / scale` 再设置窗口
+  - 无论系统缩放是 100% / 125% / 150%，窗口物理尺寸都保持约 1200×800；改缩放后重启应用即自动生效
+  - 代码中 `TARGET_PHYSICAL_W/H` 常量为目标物理尺寸，修改它即可调整
+  - 实测（125% 缩放）：物理 1218×847（含窗口边框）
+- [x] 深色/浅色主题切换（默认浅色，顶栏"☀ 浅色 / ☾ 深色"顺序，持久化，ECharts 图表同步适配）
+  - 原生 Windows 标题栏通过 DWM API 跟随主题变色（深色主题→深色标题栏，浅色→浅色）
+  - 实测：切深色后标题栏由白变深灰，切浅色恢复白色
+- [x] 进程列表排序：名称 / 流量 / 下载 / 上传 / 总流量，支持升/降序切换
+- [x] 连接明细表：采集时间列 + **连接状态列**（仅绿点/灰点，悬浮显示"连接中"/"已断开"）+ **协议类型标签**（HTTPS/HTTP/TCP/UDP/QUIC/DNS/SSH 等，按端口与 UDP 状态推断）
+  - 每列（名称、状态、时间、归属地、上行、下行、总流量）可独立点击排序
+  - 后端从 ETW 生命周期事件（connect 12 / established 15 / close 13 / reconnect 16）跟踪状态；UDP 标记为 udp
+- [x] 设置界面：顶栏"⚙ 设置"进入，IP 库的安装/更新/移除集中于此
+  - 支持"安装更新（自动下载，优先 jsDelivr 默认源）"和"手动更新（选择本地文件）"
+  - 流式下载 + 实时进度百分比
+  - 成功/失败提示结构化，随中英文切换即时重译；后端返回 `错误码|详情`，前端按码本地化（文件不存在/格式错误/网络/HTTP/文件不完整/IO/加载失败等）
+- [x] 修复：切换进程时不再弹出终端窗口（netsh/schtasks 加 CREATE_NO_WINDOW，防火墙状态加内存缓存避免重复查询）
+- [x] Windows Firewall 阻断（用户态 netsh，按程序路径阻止/解除，入站+出站）
+  - 详情页"阻止联网/解除阻止"按钮 + 确认对话框 + 已阻止横幅
+  - 实测：QQ.exe 阻断后规则生效（netsh 确认操作=阻止），解除后规则删除
+- [x] NSIS 安装包（10MB，含 netscope.exe + qqwry.dat + uninstall.exe，中英文安装界面）
+  - 静默安装实测：`start /wait NetScope_0.1.0_x64-setup.exe /S /D=<目录>` → 三个文件齐全
+  - 安装版启动实测：归属地正常显示（qqwry.dat 被正确读取）
+- [ ] 前端优化：ECharts 按需引入（当前全量包 ~1.7MB）
+
+## 安装包
+
+构建：`npm run tauri build`
+产物：`src-tauri/target/release/bundle/nsis/NetScope_0.1.0_x64-setup.exe`（约 10MB）
+
+安装模式 perMachine（装到 Program Files，需管理员），支持中英文安装界面。
+内置 qqwry.dat，安装后与 exe 同目录，应用自动读取。
+
+## IP 数据库（不打包，可自动下载）
+
+**安装包不包含 IP 库**。所有管理操作都在**设置页**（顶栏"⚙ 设置"按钮进入）：
+
+1. **安装更新（自动下载）**：点击按钮 → 自动从官方 GitHub 下载最新版 `ip2region_v4.xdb` → 校验后安装到 app data 目录并立即加载（需联网；下载失败会显示错误，可改用手动更新）
+2. **手动更新（选择文件）**：弹文件对话框选择本地 `ip2region_v4.xdb` → 复制到 app data 目录并立即加载（无需联网）
+3. **手动加载**：从 app data 目录重新加载（不弹文件对话框，用于替换文件后重载）
+4. **移除**：删除 app data 中的 xdb 并卸载内存中的库
+
+自动下载源（依次尝试，取第一个成功的）：官方 `https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb`，失败时回退到 jsDelivr 镜像 `https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb`。两者都是同一份官方数据（约 11MB）。
+设置页实时显示：加载状态、文件是否存在、文件大小、完整路径。
+库文件路径：`%APPDATA%\com.netscope.app\ip2region_v4.xdb`。
+格式 `国家|省份|城市|ISP|国家码`，国内城市级精度、含运营商信息。应用启动时自动加载已导入的库。
+
+## 已知限制
+
+- DNS 缓存命中时不产生 ETW 事件，已缓存域名的连接可能只显示 IP（首次解析可正常关联）。
+- IPv6 无归属地（纯真库仅含 IPv4）。
+- 部分进程已退出时无法反查进程名，显示为 "PID xxxxx"。
+
+## 运行方式（免 UAC）
+
+ETW 内核采集需要管理员权限。为避免每次启动都弹 UAC，采用**计划任务**方案：
+
+### 首次安装（只需授权一次）
+
+```powershell
+# 右键"以管理员身份运行"，或普通运行后按提示授权一次
+.\install.ps1
+```
+
+脚本会：
+1. 注册一个"以最高权限运行"的计划任务 `NetScope`
+2. 在桌面创建 `NetScope.lnk` 快捷方式（内部调用 `schtasks /run`）
+
+卸载：`.\uninstall.ps1`
+
+### 日常启动（不再弹 UAC）
+
+- **方式一**：双击桌面 `NetScope.lnk` 快捷方式 → 直接以最高权限启动，无 UAC
+- **方式二**：双击 `netscope.exe` → 应用检测到已安装任务，自动通过计划任务启动，无 UAC
+- **方式三**：未安装任务时双击 exe → 才弹一次 UAC 自我提权（兜底）
+
+### 构建
+
+```bash
+npm run tauri build -- --no-bundle
+```
+
+> 说明：UAC 是 Windows 安全边界，普通 exe 无法"记住授权"静默提权。计划任务把"需要管理员权限"的部分只授权一次，之后通过已提权的任务启动，这是官方支持且安全的做法。若程序异常退出残留 ETW 会话 `NetScopeEtwSession`，下次启动会自动清理。

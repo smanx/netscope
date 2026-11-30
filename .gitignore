@@ -1,0 +1,22 @@
+# Node / frontend
+node_modules/
+dist/
+*.local
+
+# Rust / Tauri build output
+target/
+src-tauri/gen/
+collector/target/
+
+# GeoIP database (11MB, downloaded/imported manually by the user at runtime)
+src-tauri/ip2region_v4.xdb
+
+# Logs and editor files
+*.log
+.DS_Store
+.vscode/
+.idea/
+
+# OS files
+Thumbs.db
+desktop.ini

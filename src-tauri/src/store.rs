@@ -1,0 +1,159 @@
+//! SQLite persistence: process identity, traffic samples, rollups.
+//!
+//! Process identity is keyed by PID (with name/path refreshed). Traffic samples
+//! reference the PID directly, so joins always line up.
+
+use rusqlite::{params, Connection};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS process (
+              pid INTEGER PRIMARY KEY,
+              name TEXT NOT NULL,
+              path TEXT NOT NULL,
+              first_seen INTEGER NOT NULL,
+              last_seen INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS traffic_sample (
+              ts INTEGER NOT NULL,
+              pid INTEGER NOT NULL,
+              bytes_up_delta INTEGER NOT NULL,
+              bytes_down_delta INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sample_pid_ts ON traffic_sample(pid, ts);
+            CREATE INDEX IF NOT EXISTS idx_sample_ts ON traffic_sample(ts);
+
+            CREATE TABLE IF NOT EXISTS connection (
+              id INTEGER PRIMARY KEY,
+              pid INTEGER NOT NULL,
+              protocol INTEGER NOT NULL,
+              remote_ip TEXT NOT NULL,
+              remote_port INTEGER NOT NULL,
+              started_at INTEGER NOT NULL,
+              ended_at INTEGER,
+              bytes_up INTEGER DEFAULT 0,
+              bytes_down INTEGER DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_conn_pid_time ON connection(pid, started_at);
+
+            CREATE TABLE IF NOT EXISTS dns_map (
+              ip TEXT PRIMARY KEY,
+              domain TEXT NOT NULL,
+              resolved_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rollup_hour (
+              hour_ts INTEGER NOT NULL,
+              pid INTEGER NOT NULL,
+              remote_ip TEXT NOT NULL,
+              bytes_up INTEGER DEFAULT 0,
+              bytes_down INTEGER DEFAULT 0,
+              conn_count INTEGER DEFAULT 0,
+              PRIMARY KEY (hour_ts, pid, remote_ip)
+            );
+            ",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Migrate old schema if present (pid column missing).
+        let has_pid: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(process)")
+                .map_err(|e| e.to_string())?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            let mut found = false;
+            for n in names.flatten() {
+                if n == "pid" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_pid {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS process;
+                 DROP TABLE IF EXISTS traffic_sample;
+                 CREATE TABLE process (pid INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+                 CREATE TABLE traffic_sample (ts INTEGER NOT NULL, pid INTEGER NOT NULL, bytes_up_delta INTEGER NOT NULL, bytes_down_delta INTEGER NOT NULL);
+                 CREATE INDEX idx_sample_pid_ts ON traffic_sample(pid, ts);
+                 CREATE INDEX idx_sample_ts ON traffic_sample(ts);",
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn upsert_process(&self, pid: u32, name: &str, path: &str, seen: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO process (pid, name, path, first_seen, last_seen) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(pid) DO UPDATE SET name=excluded.name, path=excluded.path, last_seen=excluded.last_seen",
+            params![pid as i64, name, path, seen],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn add_sample(&self, ts: i64, pid: u32, up: u64, down: u64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO traffic_sample (ts, pid, bytes_up_delta, bytes_down_delta)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![ts, pid as i64, up as i64, down as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Per-process totals since a timestamp, with name from the process table.
+    pub fn totals_since(&self, since_ms: i64) -> Result<Vec<(u32, String, i64, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.pid, p.name,
+                        COALESCE(SUM(s.bytes_up_delta),0) AS up,
+                        COALESCE(SUM(s.bytes_down_delta),0) AS down
+                 FROM process p
+                 LEFT JOIN traffic_sample s ON s.pid = p.pid AND s.ts >= ?1
+                 GROUP BY p.pid, p.name
+                 HAVING up > 0 OR down > 0
+                 ORDER BY (up + down) DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn purge_before(&self, ts_ms: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM traffic_sample WHERE ts < ?1", params![ts_ms])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}

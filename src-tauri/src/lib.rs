@@ -1,0 +1,418 @@
+pub mod etw;
+pub mod firewall;
+pub mod geo;
+pub mod geo_coords;
+pub mod process;
+pub mod store;
+pub mod titlebar;
+
+use etw::{snapshot, EtwStatus, ProcStat};
+use process::ProcResolver;
+use serde::Serialize;
+use std::sync::Arc;
+use store::Store;
+use tauri::{Emitter, Manager, State};
+
+#[derive(Serialize, Clone)]
+pub struct ProcessView {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub tx: u64,
+    pub rx: u64,
+    pub remotes: Vec<etw::RemoteStat>,
+    pub last_seen_ms: u64,
+}
+
+pub struct AppState {
+    pub store: Store,
+    pub resolver: ProcResolver,
+}
+
+fn build_views(resolver: &ProcResolver) -> Vec<ProcessView> {
+    snapshot()
+        .into_iter()
+        .map(|p: ProcStat| {
+            let (name, path) = resolver
+                .resolve(p.pid)
+                .unwrap_or_else(|| (format!("PID {}", p.pid), String::new()));
+            ProcessView {
+                pid: p.pid,
+                name,
+                path,
+                tx: p.tx,
+                rx: p.rx,
+                remotes: p.remotes,
+                last_seen_ms: p.last_seen_ms,
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn get_processes(state: State<'_, AppState>) -> Vec<ProcessView> {
+    build_views(&state.resolver)
+}
+
+#[tauri::command]
+fn get_etw_status() -> EtwStatus {
+    etw::etw_status().lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_totals(state: State<'_, AppState>, days: i64) -> Vec<serde_json::Value> {
+    let since = chrono::Utc::now().timestamp_millis() - days * 24 * 3600 * 1000;
+    match state.store.totals_since(since) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, name, up, down)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "up": up,
+                    "down": down,
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tauri::command]
+fn block_process(path: String) -> Result<(), String> {
+    firewall::block(&path)
+}
+
+#[tauri::command]
+fn unblock_process(path: String) -> Result<(), String> {
+    firewall::unblock(&path)
+}
+
+#[tauri::command]
+fn list_blocked() -> Vec<firewall::BlockRule> {
+    firewall::list_blocked()
+}
+
+#[tauri::command]
+fn is_blocked(path: String) -> bool {
+    firewall::is_blocked(&path)
+}
+
+/// Sync the native title bar theme with the app theme. `dark` = true for dark mode.
+#[tauri::command]
+fn set_titlebar_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        // Tauri's HWND (windows crate) wraps the raw pointer in field .0
+        titlebar::set_dark_mode(hwnd.0, dark)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a GeoIP database is currently loaded.
+#[tauri::command]
+fn get_geo_status() -> bool {
+    geo::is_loaded()
+}
+
+/// Build a localization-friendly error: "code|detail". The frontend maps the
+/// code to a localized message and appends the (technical) detail.
+fn gerr(code: &str, detail: impl std::fmt::Display) -> String {
+    format!("{}|{}", code, detail)
+}
+
+/// Import a GeoIP xdb file from a user-selected path into the app data directory,
+/// then load it into memory. The bundled installer does NOT ship the database.
+#[tauri::command]
+fn import_geo_database(app: tauri::AppHandle, path: String) -> Result<bool, String> {
+    let src = std::path::PathBuf::from(&path);
+    if !src.is_file() {
+        return Err(gerr("file_not_found", ""));
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| gerr("io", e))?;
+    let dst = data_dir.join("ip2region_v4.xdb");
+    std::fs::copy(&src, &dst).map_err(|e| gerr("io", e))?;
+    if geo::load(&dst) {
+        Ok(true)
+    } else {
+        Err(gerr("bad_format", ""))
+    }
+}
+
+/// Download the latest ip2region v4 xdb (streaming, with progress events),
+/// install it into app data, and load it into memory. Requires network access.
+#[tauri::command]
+async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
+    use std::io::Write;
+
+    // Prefer jsDelivr CDN (usually faster in CN); raw GitHub as fallback.
+    const URLS: &[&str] = &[
+        "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+        "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+    ];
+    const MIN_LEN: u64 = 256 + 8; // header + at least one vector-index entry
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| gerr("network", e))?;
+
+    let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| gerr("io", e))?;
+    let tmp = data_dir.join("ip2region_v4.xdb.downloading");
+
+    let mut last_error = String::new();
+    let mut downloaded_total: u64 = 0;
+    let mut succeeded = false;
+
+    for url in URLS {
+        let resp = match client.get(*url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_error = gerr("http", r.status());
+                continue;
+            }
+            Err(e) => {
+                last_error = gerr("network", e);
+                continue;
+            }
+        };
+
+        let total = resp.content_length().unwrap_or(0);
+        let mut file = match std::fs::File::create(&tmp) {
+            Ok(f) => f,
+            Err(e) => {
+                last_error = gerr("io", e);
+                continue;
+            }
+        };
+
+        let mut resp = resp;
+        let mut downloaded: u64 = 0;
+        let mut io_error = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = file.write_all(&chunk) {
+                        io_error = Some(gerr("io", e));
+                        break;
+                    }
+                    downloaded += chunk.len() as u64;
+                    // Emit progress every chunk (frontend throttles display).
+                    let _ = app.emit(
+                        "geo-download-progress",
+                        serde_json::json!({ "downloaded": downloaded, "total": total }),
+                    );
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    io_error = Some(gerr("network", e));
+                    break;
+                }
+            }
+        }
+        drop(file);
+
+        if let Some(e) = io_error {
+            last_error = e;
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        if downloaded < MIN_LEN {
+            last_error = gerr("too_small", downloaded);
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        downloaded_total = downloaded;
+        succeeded = true;
+        break;
+    }
+
+    if !succeeded {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(last_error);
+    }
+
+    // Validate header version.
+    let head = std::fs::read(&tmp).map_err(|e| gerr("io", e))?;
+    let version = u16::from_le_bytes([head[0], head[1]]);
+    if version != 2 && version != 3 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(gerr("bad_format", format!("version={version}")));
+    }
+
+    if !geo::load(&std::path::PathBuf::from(&tmp)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(gerr("load_failed", ""));
+    }
+
+    let dst = data_dir.join("ip2region_v4.xdb");
+    std::fs::copy(&tmp, &dst).map_err(|e| gerr("io", e))?;
+    let _ = std::fs::remove_file(&tmp);
+
+    if !geo::load(&dst) {
+        return Err(gerr("bad_format", ""));
+    }
+    let _ = downloaded_total;
+    Ok(true)
+}
+
+/// Remove the stored GeoIP database from app data and unload it from memory.
+#[tauri::command]
+fn remove_geo_database(app: tauri::AppHandle) -> Result<(), String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
+    let path = data_dir.join("ip2region_v4.xdb");
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| gerr("io", e))?;
+    }
+    geo::unload();
+    Ok(())
+}
+
+/// Manually (re)load the GeoIP database from app data directory (no file dialog).
+#[tauri::command]
+fn load_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
+    let path = data_dir.join("ip2region_v4.xdb");
+    if !path.exists() {
+        return Err(gerr("no_file", ""));
+    }
+    if geo::load(&path) {
+        Ok(true)
+    } else {
+        Err(gerr("bad_format", ""))
+    }
+}
+
+/// GeoIP database info: whether loaded, whether file exists on disk, size and path.
+#[tauri::command]
+fn get_geo_info(app: tauri::AppHandle) -> serde_json::Value {
+    let data_dir = app.path().app_data_dir().ok();
+    let path = data_dir.as_ref().map(|d| d.join("ip2region_v4.xdb"));
+    let file_exists = path.as_ref().map(|p| p.is_file()).unwrap_or(false);
+    let size = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    serde_json::json!({
+        "loaded": geo::is_loaded(),
+        "fileExists": file_exists,
+        "size": size,
+        "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+    })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+
+            // Dynamically size the window to a target PHYSICAL size, adapting to
+            // whatever DPI scaling the user currently has (100%, 125%, 150%, ...).
+            // Tauri's width/height config is in logical pixels, which get scaled
+            // by Windows. We compute logical = physical / scale so the window
+            // appears at the same physical size regardless of display scaling.
+            const TARGET_PHYSICAL_W: f64 = 1200.0;
+            const TARGET_PHYSICAL_H: f64 = 800.0;
+            if let Ok(Some(monitor)) = handle.primary_monitor() {
+                let scale = monitor.scale_factor();
+                if scale > 0.0 {
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let lw = (TARGET_PHYSICAL_W / scale).round() as u32;
+                        let lh = (TARGET_PHYSICAL_H / scale).round() as u32;
+                        let _ = window.set_size(tauri::LogicalSize::new(lw, lh));
+                    }
+                }
+            }
+
+            // Open SQLite under app data dir
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("failed to resolve app data dir");
+            std::fs::create_dir_all(&data_dir).ok();
+            let db_path = data_dir.join("netscope.db");
+            let store = Store::open(db_path).expect("failed to open database");
+
+            // Initialize offline GeoIP database: prefer next to the executable,
+            // then app data directory.
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let geo_candidates = vec![
+                exe_dir.clone().map(|d| d.join("ip2region_v4.xdb")),
+                Some(data_dir.join("ip2region_v4.xdb")),
+            ];
+            for candidate in geo_candidates.into_iter().flatten() {
+                if candidate.exists() {
+                    geo::load(&candidate);
+                    break;
+                }
+            }
+
+            let state = AppState {
+                store,
+                resolver: ProcResolver::new(),
+            };
+            app.manage(state);
+
+            // Start ETW collector (requires admin; handled gracefully)
+            if let Err(e) = etw::start_collector() {
+                eprintln!("[netscope] failed to start ETW: {}", e);
+            }
+
+            // Background ticker: emit realtime process list + persist samples
+            let resolver_for_tick = Arc::new(ProcResolver::new());
+            let resolver_tick = resolver_for_tick.clone();
+            std::thread::spawn(move || {
+                let mut last_tx: std::collections::HashMap<u32, (u64, u64)> =
+                    std::collections::HashMap::new();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let views = build_views(&resolver_tick);
+                    let _ = handle.emit("traffic-update", &views);
+
+                    // Persist deltas to SQLite via app state
+                    if let Some(st) = handle.try_state::<AppState>() {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        for v in &views {
+                            let prev = last_tx.get(&v.pid).copied().unwrap_or((0, 0));
+                            let up = v.tx.saturating_sub(prev.0);
+                            let down = v.rx.saturating_sub(prev.1);
+                            if up > 0 || down > 0 {
+                                let _ = st.store.upsert_process(v.pid, &v.name, &v.path, now);
+                                let _ = st.store.add_sample(now, v.pid, up, down);
+                            }
+                            last_tx.insert(v.pid, (v.tx, v.rx));
+                        }
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_processes,
+            get_etw_status,
+            get_totals,
+            block_process,
+            unblock_process,
+            list_blocked,
+            is_blocked,
+            set_titlebar_theme,
+            get_geo_status,
+            import_geo_database,
+            download_geo_database,
+            remove_geo_database,
+            load_geo_database,
+            get_geo_info
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
