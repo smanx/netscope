@@ -2,14 +2,15 @@
 
 个人项目：分析 Windows 上每个进程连接了哪些服务器、多少连接、传输多少数据。
 
-## 技术路线（已确定）
+## 技术路线（已实现）
 
 - **采集**：`Microsoft-Windows-Kernel-Network` ETW Provider（与资源监视器同源），**用户态消费，无需自研内核驱动、无需购买签名证书**，字节级精确。
-- **域名**：后续接入 `Microsoft-Windows-DNS-Client` ETW（事件 3008）+ 可选 NDIS SNI 解析。
-- **归属地**：后续接入离线 GeoIP（GeoLite2 City）。
-- **阻断**：后续接入 Windows Firewall（netsh / COM），用户态即可，无需驱动。
-- **前端**：Tauri 2 + React + TypeScript + ECharts。
-- **存储**：SQLite（rusqlite），明细 + 小时/天汇总。
+- **域名**：`Microsoft-Windows-DNS-Client` ETW（事件 3008）。
+- **归属地**：ip2region v4 xdb 离线库（设置页手动导入，不打包）。
+- **阻断**：Windows Firewall（netsh），用户态即可，无需驱动。
+- **前端**：Tauri 2 + React + TypeScript + ECharts（按需引入）。
+- **存储**：SQLite（rusqlite），明细 + 时间桶聚合。
+- **集成**：系统托盘、开机自启、单实例、窗口状态持久化、免 UAC 计划任务。
 
 ## 目录结构
 
@@ -72,18 +73,29 @@ netscope/
 - [x] Windows Firewall 阻断（用户态 netsh，按程序路径阻止/解除，入站+出站）
   - 详情页"阻止联网/解除阻止"按钮 + 确认对话框 + 已阻止横幅
   - 实测：QQ.exe 阻断后规则生效（netsh 确认操作=阻止），解除后规则删除
-- [x] NSIS 安装包（10MB，含 netscope.exe + qqwry.dat + uninstall.exe，中英文安装界面）
-  - 静默安装实测：`start /wait NetScope_0.1.0_x64-setup.exe /S /D=<目录>` → 三个文件齐全
-  - 安装版启动实测：归属地正常显示（qqwry.dat 被正确读取）
-- [ ] 前端优化：ECharts 按需引入（当前全量包 ~1.7MB）
+- [x] NSIS 安装包（约 3MB，**不含 IP 库**，中英文安装界面）
+  - 静默安装实测：三个文件齐全（netscope.exe / uninstall.exe）
+  - IP 库由用户在设置页手动导入
+
+## 第二轮迭代（全部完成）
+
+- [x] **历史流量趋势 + 时间范围切换**（今天/近3天/近7天）
+  - SQLite `traffic_sample` 按时间桶聚合（5分钟/1小时/4小时自适应），ECharts 折线图
+  - 后端 `get_traffic_series` / `get_totals_range` 命令
+- [x] **连接时长**：连接明细时间列显示持续时长（首次/末次），悬浮显示详情
+- [x] **真实进程图标**：SHGetFileInfo → HICON → DIB → PNG → base64，进程列表显示真实 exe 图标
+- [x] **防火墙规则管理**：设置页列出已阻止程序，支持逐条解除
+- [x] **系统托盘 + 开机自启**：托盘图标（显示/退出菜单）、关闭窗口隐藏到托盘、开机自启开关
+- [x] **工程质量**：ECharts 按需引入（1.8MB→1.3MB）、单实例检测、窗口状态持久化
+- [x] GitHub Actions：tag 触发正式发布、手动触发预发布；已推送 `smanx/netscope`
 
 ## 安装包
 
 构建：`npm run tauri build`
-产物：`src-tauri/target/release/bundle/nsis/NetScope_0.1.0_x64-setup.exe`（约 10MB）
+产物：`src-tauri/target/release/bundle/nsis/NetScope_0.1.0_x64-setup.exe`（约 3MB）
 
 安装模式 perMachine（装到 Program Files，需管理员），支持中英文安装界面。
-内置 qqwry.dat，安装后与 exe 同目录，应用自动读取。
+**不内置 IP 库**——安装后在设置页手动导入 xdb（见下节）。
 
 ## IP 数据库（不打包，可自动下载）
 
@@ -102,7 +114,7 @@ netscope/
 ## 已知限制
 
 - DNS 缓存命中时不产生 ETW 事件，已缓存域名的连接可能只显示 IP（首次解析可正常关联）。
-- IPv6 无归属地（纯真库仅含 IPv4）。
+- IPv6 无归属地（ip2region v4 库仅含 IPv4）。
 - 部分进程已退出时无法反查进程名，显示为 "PID xxxxx"。
 
 ## 运行方式（免 UAC）

@@ -1,5 +1,9 @@
 import { useEffect, useRef } from "react";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { MapChart, EffectScatterChart } from "echarts/charts";
+import { TooltipComponent, GeoComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
+echarts.use([MapChart, EffectScatterChart, TooltipComponent, GeoComponent, CanvasRenderer]);
 import chinaGeo from "./china.json";
 import type { Proc } from "./types";
 import { human } from "./types";

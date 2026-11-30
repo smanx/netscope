@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import SankeyView from "./SankeyView";
 import MapView from "./MapView";
 import SettingsView from "./SettingsView";
+import TrendView, { type TrafficPoint } from "./TrendView";
+import ProcIcon from "./ProcIcon";
 import { useI18n } from "./i18n";
 import { useTheme } from "./theme";
 import type { Proc, EtwStatus } from "./types";
@@ -26,6 +28,10 @@ function App() {
   const [view, setView] = useState<View>("detail");
   const [sortKey, setSortKey] = useState<SortKey>("total");
   const [sortAsc, setSortAsc] = useState(false);
+  const [hours, setHours] = useState<number>(24); // 24 / 72 / 168
+  const [series, setSeries] = useState<TrafficPoint[]>([]);
+  const [bucketMs, setBucketMs] = useState<number>(5 * 60 * 1000);
+  const [rangeTotals, setRangeTotals] = useState<{ pid: number; name: string; up: number; down: number }[]>([]);
 
   useEffect(() => {
     const refresh = () => {
@@ -51,8 +57,30 @@ function App() {
     };
   }, []);
 
-  const totalTx = useMemo(() => procs.reduce((a, p) => a + p.tx, 0), [procs]);
-  const totalRx = useMemo(() => procs.reduce((a, p) => a + p.rx, 0), [procs]);
+  // Load historical aggregate data when the time range changes.
+  useEffect(() => {
+    let active = true;
+    invoke<{ points: TrafficPoint[]; bucketMs: number }>("get_traffic_series", { hours })
+      .then((data) => {
+        if (!active) return;
+        setSeries(data.points);
+        setBucketMs(data.bucketMs);
+      })
+      .catch(() => {});
+    invoke<{ pid: number; name: string; up: number; down: number }[]>("get_totals_range", { hours })
+      .then((data) => { if (active) setRangeTotals(data); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [hours]);
+
+  const totalTx = useMemo(
+    () => (hours === 24 ? procs.reduce((a, p) => a + p.tx, 0) : rangeTotals.reduce((a, p) => a + p.up, 0)),
+    [procs, rangeTotals, hours],
+  );
+  const totalRx = useMemo(
+    () => (hours === 24 ? procs.reduce((a, p) => a + p.rx, 0) : rangeTotals.reduce((a, p) => a + p.down, 0)),
+    [procs, rangeTotals, hours],
+  );
   const selectedProc = procs.find((p) => p.pid === selected) ?? null;
   const connCount = useMemo(() => procs.reduce((a, p) => a + p.remotes.length, 0), [procs]);
 
@@ -107,7 +135,11 @@ function App() {
             title={t.settings}
             onClick={() => setView(view === "settings" ? "detail" : "settings")}
           >⚙ {t.settings}</button>
-          <span className="tag">{t.today}</span>
+          <div className="range-switch">
+            <button className={hours === 24 ? "active" : ""} onClick={() => setHours(24)}>{t.today}</button>
+            <button className={hours === 72 ? "active" : ""} onClick={() => setHours(72)}>{t.last3d}</button>
+            <button className={hours === 168 ? "active" : ""} onClick={() => setHours(168)}>{t.last7d}</button>
+          </div>
           <span className={`status-dot ${status.running ? "ok" : "err"}`} />
           <span className="status-text">
             {status.running ? t.collecting(status.events_seen) : status.error ?? t.notStarted}
@@ -151,7 +183,7 @@ function App() {
                   className={`proc-item ${selected === p.pid ? "active" : ""}`}
                   onClick={() => setSelected(p.pid)}
                 >
-                  <span className="proc-icon">{p.name.slice(0, 1).toUpperCase()}</span>
+                  <ProcIcon name={p.name} path={p.path} />
                   <span className="proc-name" title={p.path || p.name}>{p.name}</span>
                   <span className="proc-bytes">
                     {sortKey === "download" ? human(p.rx)
@@ -186,6 +218,8 @@ function App() {
               <div className="summary-value">{procs.length}</div>
             </div>
           </div>
+
+          {view === "detail" && <TrendView points={series} bucketMs={bucketMs} />}
 
           {view === "detail" && (
             selectedProc ? <Detail proc={selectedProc} /> : (
@@ -256,6 +290,14 @@ function Detail({ proc }: { proc: Proc }) {
     if (!ms) return "-";
     const d = new Date(ms);
     return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+  };
+
+  const formatDuration = (first: number, last: number) => {
+    if (!first || !last) return "-";
+    const sec = Math.max(0, Math.round((last - first) / 1000));
+    if (sec < 60) return `${sec}s`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m${sec % 60}s`;
+    return `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m`;
   };
 
   // Only two visual states: green dot = connected/connecting, gray dot = closed.
@@ -387,7 +429,13 @@ function Detail({ proc }: { proc: Proc }) {
             >
               <i className="conn-state-dot" />
             </span>
-            <span className="conn-time">{formatTime(r.last_seen_ms)}</span>
+            <span
+              className="conn-time"
+              title={`首次 ${formatTime(r.first_seen_ms)} · 持续 ${formatDuration(r.first_seen_ms, r.last_seen_ms)}`}
+            >
+              {formatTime(r.last_seen_ms)}
+              <div className="conn-duration">{formatDuration(r.first_seen_ms, r.last_seen_ms)}</div>
+            </span>
             <span className="conn-loc" title={r.location ?? ""}>{r.location ? shortLoc(r.location) : "-"}</span>
             <span className="up">{human(r.tx)}</span>
             <span className="down">{human(r.rx)}</span>

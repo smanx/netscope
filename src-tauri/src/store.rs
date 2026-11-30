@@ -150,6 +150,62 @@ impl Store {
         Ok(out)
     }
 
+    /// Aggregate traffic samples into fixed-width time buckets.
+    /// `bucket_ms` = bucket width in ms (e.g. 5min, 1hour, 1day).
+    /// Returns Vec<(bucket_start_ms, up, down)> sorted by time.
+    pub fn series(&self, since_ms: i64, bucket_ms: i64) -> Result<Vec<(i64, i64, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        // Group by floor(ts / bucket) * bucket.
+        let mut stmt = conn
+            .prepare(
+                "SELECT (ts / ?2) * ?2 AS bucket,
+                        COALESCE(SUM(bytes_up_delta),0) AS up,
+                        COALESCE(SUM(bytes_down_delta),0) AS down
+                 FROM traffic_sample
+                 WHERE ts >= ?1
+                 GROUP BY bucket
+                 ORDER BY bucket",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms, bucket_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Per-process totals within a time range (for time-range totals).
+    pub fn totals_range(&self, from_ms: i64, to_ms: i64) -> Result<Vec<(u32, String, i64, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.pid, p.name,
+                        COALESCE(SUM(s.bytes_up_delta),0) AS up,
+                        COALESCE(SUM(s.bytes_down_delta),0) AS down
+                 FROM process p
+                 JOIN traffic_sample s ON s.pid = p.pid AND s.ts >= ?1 AND s.ts <= ?2
+                 GROUP BY p.pid, p.name
+                 HAVING up > 0 OR down > 0
+                 ORDER BY (up + down) DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![from_ms, to_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     pub fn purge_before(&self, ts_ms: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM traffic_sample WHERE ts < ?1", params![ts_ms])

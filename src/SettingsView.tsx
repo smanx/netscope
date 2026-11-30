@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { isEnabled, enable, disable } from "@tauri-apps/plugin-autostart";
 import { useI18n, type Dict } from "./i18n";
 import { human } from "./types";
 
@@ -11,6 +12,8 @@ type GeoInfo = {
   size: number;
   path: string;
 };
+
+type BlockRule = { path: string; rule_name: string; blocked: boolean };
 
 /** Structured message so it re-translates when the language changes. */
 type Msg =
@@ -60,15 +63,22 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
   });
   const [msg, setMsg] = useState<Msg | null>(null);
   const [busy, setBusy] = useState(false);
+  const [blockRules, setBlockRules] = useState<BlockRule[]>([]);
+  const [ruleMsg, setRuleMsg] = useState("");
+  const [autoStart, setAutoStart] = useState(false);
 
   const refresh = useCallback(() => {
     invoke<GeoInfo>("get_geo_info")
       .then(setGeo)
       .catch((e) => setMsg({ kind: "error", detail: String(e) }));
+    invoke<BlockRule[]>("list_blocked")
+      .then(setBlockRules)
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
     refresh();
+    isEnabled().then(setAutoStart).catch(() => {});
   }, [refresh]);
 
   // Live download progress from the backend.
@@ -136,6 +146,31 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
     }
   };
 
+  const onUnblockRule = async (ruleName: string) => {
+    if (!window.confirm(t.unblockRuleConfirm)) return;
+    try {
+      await invoke("remove_block_rule", { ruleName });
+      setRuleMsg(t.ruleRemoved);
+      refresh();
+    } catch (err) {
+      setMsg({ kind: "error", detail: String(err) });
+    }
+  };
+
+  const onToggleAutoStart = async () => {
+    try {
+      if (autoStart) {
+        await disable();
+        setAutoStart(false);
+      } else {
+        await enable();
+        setAutoStart(true);
+      }
+    } catch (e) {
+      setMsg({ kind: "error", detail: String(e) });
+    }
+  };
+
   return (
     <div className="settings-view">
       <div className="settings-header">
@@ -185,6 +220,49 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
             </div>
           )}
           <div className="settings-hint">{t.downloadHint}</div>
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h2>{t.firewallSection}</h2>
+        <p className="settings-desc">{t.firewallDesc}</p>
+        <div className="settings-card">
+          {blockRules.length === 0 ? (
+            <div className="settings-muted">{t.firewallEmpty}</div>
+          ) : (
+            <div className="rule-list">
+              {blockRules.map((r) => {
+                // rule_name = "NetScope Block: <path with underscores>"
+                const display = r.rule_name.replace(/^NetScope Block: /, "").replace(/_/g, "\\");
+                return (
+                  <div className="rule-row" key={r.rule_name}>
+                    <span className="rule-path" title={r.rule_name}>{display}</span>
+                    <button
+                      className="settings-btn danger"
+                      onClick={() => onUnblockRule(r.rule_name)}
+                    >{t.unblockRule}</button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {ruleMsg && <div className="settings-msg">✓ {ruleMsg}</div>}
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h2>{t.startupSection}</h2>
+        <div className="settings-card">
+          <div className="settings-row">
+            <div>
+              <div className="settings-label">{t.autoStart}</div>
+              <div className="settings-hint">{t.autoStartDesc}</div>
+            </div>
+            <button
+              className={`settings-btn ${autoStart ? "primary" : ""}`}
+              onClick={onToggleAutoStart}
+            >{autoStart ? "ON" : "OFF"}</button>
+          </div>
         </div>
       </div>
     </div>

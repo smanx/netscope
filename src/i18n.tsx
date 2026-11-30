@@ -9,6 +9,10 @@ const dict: Record<Lang, Dict> = {
     tabSankey: "流量流向",
     tabMap: "连接地图",
     today: "今天",
+    last3d: "近3天",
+    last7d: "近7天",
+    trend: "流量趋势",
+    noHistory: "暂无历史数据",
     collecting: (n: number) => `采集中 · ${n} 事件`,
     notStarted: "采集未启动",
     processes: (n: number) => `联网进程 (${n})`,
@@ -104,6 +108,15 @@ const dict: Record<Lang, Dict> = {
     geoNoFile: "应用数据目录中没有数据库文件",
     backToMain: "返回主界面",
     downloadHint: "可从 lionsoul2014/ip2region 下载 ip2region_v4.xdb",
+    firewallSection: "防火墙规则",
+    firewallDesc: "已被阻止联网的程序。解除后规则将被删除。",
+    firewallEmpty: "暂无已阻止的程序",
+    unblockRule: "解除",
+    unblockRuleConfirm: "确定解除该程序的阻止规则吗？",
+    ruleRemoved: "已解除阻止",
+    startupSection: "启动选项",
+    autoStart: "开机自启动",
+    autoStartDesc: "登录 Windows 后自动运行 NetScope",
   },
   en: {
     appTitle: "Application Network Activity",
@@ -111,6 +124,10 @@ const dict: Record<Lang, Dict> = {
     tabSankey: "Flow",
     tabMap: "Map",
     today: "Today",
+    last3d: "3 days",
+    last7d: "7 days",
+    trend: "Traffic Trend",
+    noHistory: "No historical data",
     collecting: (n: number) => `Collecting · ${n} events`,
     notStarted: "Collector not started",
     processes: (n: number) => `Processes (${n})`,
@@ -206,6 +223,15 @@ const dict: Record<Lang, Dict> = {
     geoNoFile: "No database file in app data directory",
     backToMain: "Back to main",
     downloadHint: "Download ip2region_v4.xdb from lionsoul2014/ip2region",
+    firewallSection: "Firewall Rules",
+    firewallDesc: "Programs blocked from network access. Removing a rule unblocks the program.",
+    firewallEmpty: "No blocked programs",
+    unblockRule: "Unblock",
+    unblockRuleConfirm: "Remove this block rule?",
+    ruleRemoved: "Rule removed",
+    startupSection: "Startup",
+    autoStart: "Start on Windows login",
+    autoStartDesc: "Run NetScope automatically after you log in",
   },
 };
 
@@ -215,6 +241,10 @@ export type Dict = {
   tabSankey: string;
   tabMap: string;
   today: string;
+  last3d: string;
+  last7d: string;
+  trend: string;
+  noHistory: string;
   collecting: (n: number) => string;
   notStarted: string;
   processes: (n: number) => string;
@@ -310,6 +340,15 @@ export type Dict = {
   geoNoFile: string;
   backToMain: string;
   downloadHint: string;
+  firewallSection: string;
+  firewallDesc: string;
+  firewallEmpty: string;
+  unblockRule: string;
+  unblockRuleConfirm: string;
+  ruleRemoved: string;
+  startupSection: string;
+  autoStart: string;
+  autoStartDesc: string;
 };
 
 type Ctx = { lang: Lang; setLang: (l: Lang) => void; t: Dict };

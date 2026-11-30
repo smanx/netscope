@@ -2,6 +2,7 @@ pub mod etw;
 pub mod firewall;
 pub mod geo;
 pub mod geo_coords;
+pub mod icon;
 pub mod process;
 pub mod store;
 pub mod titlebar;
@@ -12,6 +13,8 @@ use serde::Serialize;
 use std::sync::Arc;
 use store::Store;
 use tauri::{Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
 
 #[derive(Serialize, Clone)]
 pub struct ProcessView {
@@ -78,6 +81,52 @@ fn get_totals(state: State<'_, AppState>, days: i64) -> Vec<serde_json::Value> {
     }
 }
 
+/// Traffic time series for the given range (hours). Returns
+/// { points: [{t, up, down}], bucketMs }.
+#[tauri::command]
+fn get_traffic_series(state: State<'_, AppState>, hours: i64) -> serde_json::Value {
+    let now = chrono::Utc::now().timestamp_millis();
+    let from = now - hours * 3600 * 1000;
+    // Bucket width: 5min for <=1day, 1hour for <=3days, 4hours for 7days.
+    let bucket_ms: i64 = if hours <= 24 {
+        5 * 60 * 1000
+    } else if hours <= 72 {
+        60 * 60 * 1000
+    } else {
+        4 * 60 * 60 * 1000
+    };
+    let points = match state.store.series(from, bucket_ms) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(t, up, down)| serde_json::json!({ "t": t, "up": up, "down": down }))
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    serde_json::json!({ "points": points, "bucketMs": bucket_ms, "from": from, "to": now })
+}
+
+/// Per-process totals within the given range (hours).
+#[tauri::command]
+fn get_totals_range(state: State<'_, AppState>, hours: i64) -> Vec<serde_json::Value> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let from = now - hours * 3600 * 1000;
+    match state.store.totals_range(from, now) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(pid, name, up, down)| {
+                serde_json::json!({ "pid": pid, "name": name, "up": up, "down": down })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Extract an executable's icon as a base64 PNG data URL.
+#[tauri::command]
+fn get_process_icon(path: String) -> Option<String> {
+    icon::get_icon(&path)
+}
+
 #[tauri::command]
 fn block_process(path: String) -> Result<(), String> {
     firewall::block(&path)
@@ -86,6 +135,12 @@ fn block_process(path: String) -> Result<(), String> {
 #[tauri::command]
 fn unblock_process(path: String) -> Result<(), String> {
     firewall::unblock(&path)
+}
+
+/// Remove a firewall block rule by its rule name (from list_blocked).
+#[tauri::command]
+fn remove_block_rule(rule_name: String) -> Result<(), String> {
+    firewall::remove_block_rule(&rule_name)
 }
 
 #[tauri::command]
@@ -309,9 +364,65 @@ fn get_geo_info(app: tauri::AppHandle) -> serde_json::Value {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // A second instance was launched: focus the existing window.
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // System tray icon with Show / Quit menu.
+            let show_item = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().cloned().ok_or("no window icon")?)
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                })
+                .build(app)?;
+
+            // Minimize to tray on window close instead of quitting.
+            if let Some(window) = app.get_webview_window("main") {
+                let w = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = w.hide();
+                    }
+                });
+            }
 
             // Dynamically size the window to a target PHYSICAL size, adapting to
             // whatever DPI scaling the user currently has (100%, 125%, 150%, ...).
@@ -401,8 +512,12 @@ pub fn run() {
             get_processes,
             get_etw_status,
             get_totals,
+            get_traffic_series,
+            get_totals_range,
+            get_process_icon,
             block_process,
             unblock_process,
+            remove_block_rule,
             list_blocked,
             is_blocked,
             set_titlebar_theme,

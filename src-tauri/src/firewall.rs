@@ -123,6 +123,14 @@ pub fn list_blocked() -> Vec<BlockRule> {
     rules
 }
 
+/// Remove a block rule by its exact rule name (including the "(in)" variant).
+pub fn remove_block_rule(rule_name: &str) -> Result<(), String> {
+    let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", rule_name)]);
+    let in_name = format!("{} (in)", rule_name);
+    let _ = run_netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={}", in_name)]);
+    Ok(())
+}
+
 /// Check if a program is blocked.
 pub fn is_blocked(path: &str) -> bool {
     // Cache hit: no netsh process spawned.
