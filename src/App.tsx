@@ -122,25 +122,29 @@ function App() {
     return () => { active = false; clearInterval(timer); };
   }, [hours]);
 
-  // Use the larger of (persisted DB totals, live ETW totals): on restart the
+  // Merge persisted DB totals into each process's live stats: on restart the
   // DB value survives while live resets to 0; while running the live value
-  // advances between DB refreshes. Neither view appears to "clear".
-  const totalTx = useMemo(() => {
-    const live = procs.reduce((a, p) => a + p.tx, 0);
-    const db = rangeTotals.reduce((a, p) => a + p.up, 0);
-    return Math.max(live, db);
+  // advances between DB refreshes. Speed still uses the raw live values.
+  const displayProcs = useMemo(() => {
+    const db = new Map(rangeTotals.map((r) => [r.pid, r]));
+    return procs.map((p) => {
+      const r = db.get(p.pid);
+      // Guard against PID reuse: only merge DB totals when the process name
+      // matches, otherwise a recycled PID would inherit a stale process's data.
+      return r && r.name === p.name
+        ? { ...p, tx: Math.max(p.tx, r.up), rx: Math.max(p.rx, r.down) }
+        : p;
+    });
   }, [procs, rangeTotals]);
-  const totalRx = useMemo(() => {
-    const live = procs.reduce((a, p) => a + p.rx, 0);
-    const db = rangeTotals.reduce((a, p) => a + p.down, 0);
-    return Math.max(live, db);
-  }, [procs, rangeTotals]);
-  const selectedProc = procs.find((p) => p.pid === selected) ?? null;
-  const connCount = useMemo(() => procs.reduce((a, p) => a + p.remotes.length, 0), [procs]);
+
+  const totalTx = useMemo(() => displayProcs.reduce((a, p) => a + p.tx, 0), [displayProcs]);
+  const totalRx = useMemo(() => displayProcs.reduce((a, p) => a + p.rx, 0), [displayProcs]);
+  const selectedProc = displayProcs.find((p) => p.pid === selected) ?? null;
+  const connCount = useMemo(() => displayProcs.reduce((a, p) => a + p.remotes.length, 0), [displayProcs]);
 
   const sortedProcs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const arr = procs.filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q));
+    const arr = displayProcs.filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q));
     const val = (p: Proc): number | string => {
       switch (sortKey) {
         case "name": return p.name.toLowerCase();
@@ -162,7 +166,7 @@ function App() {
       return sortAsc ? cmp : -cmp;
     });
     return arr;
-  }, [procs, sortKey, sortAsc, search]);
+  }, [displayProcs, sortKey, sortAsc, search]);
 
   return (
     <div className="app">
@@ -310,8 +314,8 @@ function App() {
               </div>
             )
           )}
-          {view === "sankey" && <SankeyView procs={procs} />}
-          {view === "map" && <MapView procs={procs} />}
+          {view === "sankey" && <SankeyView procs={displayProcs} />}
+          {view === "map" && <MapView procs={displayProcs} />}
         </main>
         </>
         )}
