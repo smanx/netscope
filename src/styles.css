@@ -314,6 +314,27 @@ body {
 }
 .trend-title { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
 .trend-chart { width: 100%; height: 140px; }
+.detail .trend-card { height: 150px; margin-bottom: 20px; }
+.detail .trend-chart { height: 114px; }
+.search-box { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.search-box input, .conn-search {
+  width: 100%; padding: 7px 10px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel2);
+  color: var(--text); font-size: 12px; outline: none;
+}
+.search-box input:focus, .conn-search:focus { border-color: var(--blue); }
+.conn-search { width: auto; flex: 1; max-width: 260px; margin-left: auto; padding: 4px 10px; }
+.retention-control { display: flex; align-items: center; gap: 8px; }
+.retention-control input {
+  width: 72px; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--panel2);
+  color: var(--text); font-size: 13px; outline: none;
+}
+.retention-control input:focus { border-color: var(--blue); }
+.geo-lib-row { padding: 10px 0; border-top: 1px solid var(--border); }
+.geo-lib-row:first-of-type { border-top: none; }
+.geo-lib-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-size: 13px; }
+.geo-lib-row .settings-actions { margin-top: 8px; }
 .detail { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px; }
 .detail-head { margin-bottom: 24px; }
 .detail-name { font-size: 22px; font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 14px; }
@@ -334,7 +355,7 @@ body {
 .stat { flex: 1; background: var(--panel2); border-radius: 10px; padding: 16px; }
 .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
 .stat-value { font-size: 22px; font-weight: 600; }
-.section-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; color: var(--muted); }
+.section-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
 .conn-table { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .conn-row {
   display: grid; grid-template-columns: 1.5fr 0.75fr 0.6fr 1.25fr 70px 70px 70px;

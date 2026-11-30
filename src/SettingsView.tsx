@@ -6,11 +6,15 @@ import { isEnabled, enable, disable } from "@tauri-apps/plugin-autostart";
 import { useI18n, type Dict } from "./i18n";
 import { human } from "./types";
 
-type GeoInfo = {
-  loaded: boolean;
+type GeoLib = {
   fileExists: boolean;
   size: number;
   path: string;
+};
+type GeoInfo = {
+  loaded: boolean;
+  v4: GeoLib;
+  v6: GeoLib;
 };
 
 type BlockRule = { path: string; rule_name: string; blocked: boolean };
@@ -55,17 +59,20 @@ function renderMsg(m: Msg, t: Dict): string {
 
 export default function SettingsView({ onBack }: { onBack: () => void }) {
   const { t } = useI18n();
+  const emptyLib: GeoLib = { fileExists: false, size: 0, path: "" };
   const [geo, setGeo] = useState<GeoInfo>({
     loaded: false,
-    fileExists: false,
-    size: 0,
-    path: "",
+    v4: { ...emptyLib },
+    v6: { ...emptyLib },
   });
   const [msg, setMsg] = useState<Msg | null>(null);
   const [busy, setBusy] = useState(false);
   const [blockRules, setBlockRules] = useState<BlockRule[]>([]);
   const [ruleMsg, setRuleMsg] = useState("");
   const [autoStart, setAutoStart] = useState(false);
+  const [retention, setRetention] = useState<number>(0);
+  const [retentionInput, setRetentionInput] = useState("0");
+  const [retentionMsg, setRetentionMsg] = useState("");
 
   const refresh = useCallback(() => {
     invoke<GeoInfo>("get_geo_info")
@@ -79,6 +86,9 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
   useEffect(() => {
     refresh();
     isEnabled().then(setAutoStart).catch(() => {});
+    invoke<number>("get_retention_days")
+      .then((d) => { setRetention(d); setRetentionInput(String(d)); })
+      .catch(() => {});
   }, [refresh]);
 
   // Live download progress from the backend.
@@ -98,11 +108,12 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
     };
   }, []);
 
-  const onInstall = async () => {
+  const onInstall = async (which: "v4" | "v6") => {
     try {
       setBusy(true);
       setMsg({ kind: "installing" });
-      await invoke<boolean>("download_geo_database");
+      const cmd = which === "v6" ? "download_geo_database_v6" : "download_geo_database";
+      await invoke<boolean>(cmd);
       setMsg({ kind: "ok", which: "updated" });
       refresh();
     } catch (err) {
@@ -120,9 +131,10 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
         filters: [{ name: "IP Database", extensions: ["xdb"] }],
       });
       if (!selected || typeof selected !== "string") return;
-      if (geo.fileExists && !window.confirm(t.geoInstallConfirm)) return;
+      if (!window.confirm(t.geoInstallConfirm)) return;
       setBusy(true);
       setMsg({ kind: "installing" });
+      // Backend auto-detects v4/v6 from the file header.
       await invoke<boolean>("import_geo_database", { path: selected });
       setMsg({ kind: "ok", which: "updated" });
       refresh();
@@ -134,15 +146,25 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
     }
   };
 
-  const onRemove = async () => {
+  const onRemove = async (which: "v4" | "v6") => {
     if (!window.confirm(t.geoRemoveConfirm)) return;
     try {
-      await invoke("remove_geo_database");
+      await invoke("remove_geo_database", { which });
       setMsg({ kind: "ok", which: "removed" });
       refresh();
     } catch (err) {
       setMsg({ kind: "error", detail: String(err) });
       console.error("remove_geo_database failed:", err);
+    }
+  };
+
+  const onReload = async (which: "v4" | "v6") => {
+    try {
+      await invoke("load_geo_database", { which });
+      setMsg({ kind: "ok", which: "updated" });
+      refresh();
+    } catch (err) {
+      setMsg({ kind: "error", detail: String(err) });
     }
   };
 
@@ -171,6 +193,18 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
     }
   };
 
+  const onSaveRetention = async () => {
+    const days = Math.max(0, parseInt(retentionInput, 10) || 0);
+    try {
+      await invoke("set_retention_days", { days });
+      setRetention(days);
+      setRetentionInput(String(days));
+      setRetentionMsg(t.retentionSaved);
+    } catch (e) {
+      setMsg({ kind: "error", detail: String(e) });
+    }
+  };
+
   return (
     <div className="settings-view">
       <div className="settings-header">
@@ -189,29 +223,36 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
               {geo.loaded ? t.geoLoadedState : t.geoUnloaded}
             </span>
           </div>
-          <div className="settings-row">
-            <span className="settings-label">{t.geoFilePresent}</span>
-            <span className={geo.fileExists ? "settings-ok" : "settings-muted"}>
-              {geo.fileExists ? t.geoFilePresent : t.geoFileAbsent}
-              {geo.size > 0 && ` · ${t.geoSize} ${human(geo.size)}`}
-            </span>
-          </div>
-          {geo.path && (
-            <div className="settings-row">
-              <span className="settings-label">{t.geoPath}</span>
-              <span className="settings-path">{geo.path}</span>
-            </div>
-          )}
-
+          {(["v4", "v6"] as const).map((which) => {
+            const lib = geo[which];
+            const label = which === "v6" ? "IPv6" : "IPv4";
+            return (
+              <div className="geo-lib-row" key={which}>
+                <div className="geo-lib-head">
+                  <strong>{label}</strong>
+                  <span className={lib.fileExists ? "settings-ok" : "settings-muted"}>
+                    {lib.fileExists ? t.geoFilePresent : t.geoFileAbsent}
+                    {lib.size > 0 && ` · ${t.geoSize} ${human(lib.size)}`}
+                  </span>
+                </div>
+                {lib.path && <div className="settings-path">{lib.path}</div>}
+                <div className="settings-actions">
+                  <button className="settings-btn primary" onClick={() => onInstall(which)} disabled={busy}>
+                    {t.geoInstall}
+                  </button>
+                  <button className="settings-btn" onClick={() => onReload(which)} disabled={busy || !lib.fileExists}>
+                    {t.geoLoad}
+                  </button>
+                  <button className="settings-btn danger" onClick={() => onRemove(which)} disabled={busy || !lib.fileExists}>
+                    {t.geoRemove}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
           <div className="settings-actions">
-            <button className="settings-btn primary" onClick={onInstall} disabled={busy}>
-              {t.geoInstall}
-            </button>
             <button className="settings-btn" onClick={onManualUpdate} disabled={busy}>
               {t.geoManualUpdate}
-            </button>
-            <button className="settings-btn danger" onClick={onRemove} disabled={busy || !geo.fileExists}>
-              {t.geoRemove}
             </button>
           </div>
           {msg && (
@@ -263,6 +304,32 @@ export default function SettingsView({ onBack }: { onBack: () => void }) {
               onClick={onToggleAutoStart}
             >{autoStart ? "ON" : "OFF"}</button>
           </div>
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h2>{t.retentionSection}</h2>
+        <p className="settings-desc">{t.retentionDesc}</p>
+        <div className="settings-card">
+          <div className="settings-row">
+            <div>
+              <div className="settings-label">{t.retentionDays}</div>
+              <div className="settings-hint">
+                {retention === 0 ? t.retentionForever : `${retention} ${t.retentionDaysUnit}`}
+              </div>
+            </div>
+            <div className="retention-control">
+              <input
+                type="number"
+                min="0"
+                value={retentionInput}
+                onChange={(e) => setRetentionInput(e.target.value)}
+                aria-label={t.retentionDays}
+              />
+              <button className="settings-btn primary" onClick={onSaveRetention}>{t.retentionSet}</button>
+            </div>
+          </div>
+          {retentionMsg && <div className="settings-msg">✓ {retentionMsg}</div>}
         </div>
       </div>
     </div>

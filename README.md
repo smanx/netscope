@@ -6,7 +6,7 @@
 
 - **采集**：`Microsoft-Windows-Kernel-Network` ETW Provider（与资源监视器同源），**用户态消费，无需自研内核驱动、无需购买签名证书**，字节级精确。
 - **域名**：`Microsoft-Windows-DNS-Client` ETW（事件 3008）。
-- **归属地**：ip2region v4 xdb 离线库（设置页手动导入，不打包）。
+- **归属地**：ip2region v4/v6 xdb 离线库（设置页手动导入，不打包；支持 IPv6）。
 - **阻断**：Windows Firewall（netsh），用户态即可，无需驱动。
 - **前端**：Tauri 2 + React + TypeScript + ECharts（按需引入）。
 - **存储**：SQLite（rusqlite），明细 + 时间桶聚合。
@@ -89,6 +89,24 @@ netscope/
 - [x] **工程质量**：ECharts 按需引入（1.8MB→1.3MB）、单实例检测、窗口状态持久化
 - [x] GitHub Actions：tag 触发正式发布、手动触发预发布；已推送 `smanx/netscope`
 
+## 第三轮迭代（全部完成）
+
+### 第一梯队：数据可见性
+- [x] **实时网速显示**：汇总区新增上行/下行速度卡（相邻快照字节差÷时间间隔），实时更新
+- [x] **单进程流量趋势**：详情面板显示所选进程自己的折线图（`get_process_series` 按 pid 聚合），复用时间范围切换
+- [x] **进程/连接搜索**：进程列表加搜索框；连接明细加域名/IP/归属地搜索框，均即时过滤
+
+### 第二梯队：数据完整性
+- [x] **DNS 缓存域名补全**：`DnsGetCacheDataTable` 枚举系统 DNS 缓存域名列表，再用 `DnsQueryW`（`DNS_QUERY_NO_WIRE_QUERY`，只查缓存不发网络包）反查 A/AAAA 记录，建立 IP→域名映射
+  - 解决"DNS 缓存命中时 ETW 3008 事件不触发、连接只显示 IP"的问题
+  - 启动时刷新一次，之后每 30 秒刷新；不覆盖 ETW 实时采集的新鲜条目
+  - 实测一次补全 46 条缓存映射
+  - 说明：这是**用户态 DNS 缓存补全**而非 TLS SNI 抓包——NDIS PacketCapture 抓包无进程上下文且全流量开销大，ECH 普及后 SNI 也在失效；DNS 缓存补全以零抓包开销覆盖了主要痛点
+- [x] **IPv6 归属地支持**：重写 geo.rs 同时支持 v4/v6 xdb（header 偏移16 的 IPVersion 区分，段索引 14 vs 38 字节，IP 字节序比较），IPv4-mapped 兼容
+  - 设置页 IPv4/IPv6 双库独立管理（安装更新/手动加载/移除），手动导入自动按 header 版本归档
+  - v6 库 `ip2region_v6.xdb`（约 37MB）从官方源下载，不打包
+- [x] **数据保留策略**：设置页可设保留天数（0=永久），启动时和运行时每小时自动 `purge_before` 清理过期流量明细，配置持久化到 `retention.txt`
+
 ## 安装包
 
 构建：`npm run tauri build`
@@ -113,8 +131,8 @@ netscope/
 
 ## 已知限制
 
-- DNS 缓存命中时不产生 ETW 事件，已缓存域名的连接可能只显示 IP（首次解析可正常关联）。
-- IPv6 无归属地（ip2region v4 库仅含 IPv4）。
+- DNS 缓存命中时 ETW 3008 事件不触发，但已通过 DNS 缓存补全（`dns_cache.rs`）缓解——极少数特殊解析（如 DoH、hosts 文件）仍可能只显示 IP。
+- IPv6 归属地需用户在设置页手动导入 `ip2region_v6.xdb`（约 37MB，不打包）后才能显示。
 - 部分进程已退出时无法反查进程名，显示为 "PID xxxxx"。
 
 ## 运行方式（免 UAC）

@@ -1,3 +1,4 @@
+pub mod dns_cache;
 pub mod etw;
 pub mod firewall;
 pub mod geo;
@@ -10,6 +11,7 @@ pub mod titlebar;
 use etw::{snapshot, EtwStatus, ProcStat};
 use process::ProcResolver;
 use serde::Serialize;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use store::Store;
 use tauri::{Emitter, Manager, State};
@@ -30,6 +32,22 @@ pub struct ProcessView {
 pub struct AppState {
     pub store: Store,
     pub resolver: ProcResolver,
+}
+
+/// Data retention in days. 0 = keep forever.
+static RETENTION_DAYS: AtomicI64 = AtomicI64::new(0);
+
+fn retention_file(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("retention.txt"))
+}
+
+fn load_retention(app: &tauri::AppHandle) -> i64 {
+    let days = retention_file(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    RETENTION_DAYS.store(days.max(0), Ordering::Relaxed);
+    days.max(0)
 }
 
 fn build_views(resolver: &ProcResolver) -> Vec<ProcessView> {
@@ -81,20 +99,24 @@ fn get_totals(state: State<'_, AppState>, days: i64) -> Vec<serde_json::Value> {
     }
 }
 
+fn bucket_width(hours: i64) -> i64 {
+    // Bucket width: 5min for <=1day, 1hour for <=3days, 4hours for 7days.
+    if hours <= 24 {
+        5 * 60 * 1000
+    } else if hours <= 72 {
+        60 * 60 * 1000
+    } else {
+        4 * 60 * 60 * 1000
+    }
+}
+
 /// Traffic time series for the given range (hours). Returns
 /// { points: [{t, up, down}], bucketMs }.
 #[tauri::command]
 fn get_traffic_series(state: State<'_, AppState>, hours: i64) -> serde_json::Value {
     let now = chrono::Utc::now().timestamp_millis();
     let from = now - hours * 3600 * 1000;
-    // Bucket width: 5min for <=1day, 1hour for <=3days, 4hours for 7days.
-    let bucket_ms: i64 = if hours <= 24 {
-        5 * 60 * 1000
-    } else if hours <= 72 {
-        60 * 60 * 1000
-    } else {
-        4 * 60 * 60 * 1000
-    };
+    let bucket_ms = bucket_width(hours);
     let points = match state.store.series(from, bucket_ms) {
         Ok(rows) => rows
             .into_iter()
@@ -103,6 +125,43 @@ fn get_traffic_series(state: State<'_, AppState>, hours: i64) -> serde_json::Val
         Err(_) => Vec::new(),
     };
     serde_json::json!({ "points": points, "bucketMs": bucket_ms, "from": from, "to": now })
+}
+
+/// Traffic time series for one process in the given range (hours).
+#[tauri::command]
+fn get_process_series(state: State<'_, AppState>, pid: u32, hours: i64) -> serde_json::Value {
+    let now = chrono::Utc::now().timestamp_millis();
+    let from = now - hours * 3600 * 1000;
+    let bucket_ms = bucket_width(hours);
+    let points = match state.store.series_pid(pid, from, bucket_ms) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(t, up, down)| serde_json::json!({ "t": t, "up": up, "down": down }))
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    serde_json::json!({ "points": points, "bucketMs": bucket_ms })
+}
+
+/// Get current data retention days (0 = forever).
+#[tauri::command]
+fn get_retention_days() -> i64 {
+    RETENTION_DAYS.load(Ordering::Relaxed)
+}
+
+/// Set data retention days and immediately purge old samples. 0 = forever.
+#[tauri::command]
+fn set_retention_days(app: tauri::AppHandle, state: State<'_, AppState>, days: i64) -> Result<(), String> {
+    let days = days.max(0);
+    RETENTION_DAYS.store(days, Ordering::Relaxed);
+    if let Some(p) = retention_file(&app) {
+        std::fs::write(p, days.to_string()).map_err(|e| e.to_string())?;
+    }
+    if days > 0 {
+        let cutoff = chrono::Utc::now().timestamp_millis() - days * 24 * 3600 * 1000;
+        state.store.purge_before(cutoff)?;
+    }
+    Ok(())
 }
 
 /// Per-process totals within the given range (hours).
@@ -177,17 +236,36 @@ fn gerr(code: &str, detail: impl std::fmt::Display) -> String {
     format!("{}|{}", code, detail)
 }
 
+/// Detect xdb IP version from the header: 4, 6, or 0 (invalid).
+fn xdb_version(path: &std::path::Path) -> u8 {
+    let head = match std::fs::read(path) {
+        Ok(h) if h.len() >= 18 => h,
+        _ => return 0,
+    };
+    let version = u16::from_le_bytes([head[0], head[1]]);
+    if version != 2 && version != 3 {
+        return 0;
+    }
+    let ip_ver = u16::from_le_bytes([head[16], head[17]]);
+    if ip_ver == 6 { 6 } else { 4 }
+}
+
 /// Import a GeoIP xdb file from a user-selected path into the app data directory,
-/// then load it into memory. The bundled installer does NOT ship the database.
+/// then load it into memory. Auto-detects v4/v6 and stores under the right name.
 #[tauri::command]
 fn import_geo_database(app: tauri::AppHandle, path: String) -> Result<bool, String> {
     let src = std::path::PathBuf::from(&path);
     if !src.is_file() {
         return Err(gerr("file_not_found", ""));
     }
+    let ver = xdb_version(&src);
+    if ver == 0 {
+        return Err(gerr("bad_format", ""));
+    }
     let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
     std::fs::create_dir_all(&data_dir).map_err(|e| gerr("io", e))?;
-    let dst = data_dir.join("ip2region_v4.xdb");
+    let name = if ver == 6 { "ip2region_v6.xdb" } else { "ip2region_v4.xdb" };
+    let dst = data_dir.join(name);
     std::fs::copy(&src, &dst).map_err(|e| gerr("io", e))?;
     if geo::load(&dst) {
         Ok(true)
@@ -196,17 +274,11 @@ fn import_geo_database(app: tauri::AppHandle, path: String) -> Result<bool, Stri
     }
 }
 
-/// Download the latest ip2region v4 xdb (streaming, with progress events),
-/// install it into app data, and load it into memory. Requires network access.
-#[tauri::command]
-async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
+/// Download an ip2region xdb (streaming, with progress events), install it into
+/// app data and load it into memory. `file_name` decides v4 vs v6 storage.
+async fn download_xdb(app: &tauri::AppHandle, urls: &[&str], file_name: &str, expect_ver: u8) -> Result<bool, String> {
     use std::io::Write;
 
-    // Prefer jsDelivr CDN (usually faster in CN); raw GitHub as fallback.
-    const URLS: &[&str] = &[
-        "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
-        "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
-    ];
     const MIN_LEN: u64 = 256 + 8; // header + at least one vector-index entry
 
     let client = reqwest::Client::builder()
@@ -217,13 +289,13 @@ async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
 
     let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
     std::fs::create_dir_all(&data_dir).map_err(|e| gerr("io", e))?;
-    let tmp = data_dir.join("ip2region_v4.xdb.downloading");
+    let tmp_name = format!("{}.downloading", file_name);
+    let tmp = data_dir.join(&tmp_name);
 
     let mut last_error = String::new();
-    let mut downloaded_total: u64 = 0;
     let mut succeeded = false;
 
-    for url in URLS {
+    for url in urls {
         let resp = match client.get(*url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
@@ -256,7 +328,6 @@ async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
                         break;
                     }
                     downloaded += chunk.len() as u64;
-                    // Emit progress every chunk (frontend throttles display).
                     let _ = app.emit(
                         "geo-download-progress",
                         serde_json::json!({ "downloaded": downloaded, "total": total }),
@@ -281,7 +352,6 @@ async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
             let _ = std::fs::remove_file(&tmp);
             continue;
         }
-        downloaded_total = downloaded;
         succeeded = true;
         break;
     }
@@ -291,47 +361,64 @@ async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
         return Err(last_error);
     }
 
-    // Validate header version.
-    let head = std::fs::read(&tmp).map_err(|e| gerr("io", e))?;
-    let version = u16::from_le_bytes([head[0], head[1]]);
-    if version != 2 && version != 3 {
+    if xdb_version(&tmp) != expect_ver {
         let _ = std::fs::remove_file(&tmp);
-        return Err(gerr("bad_format", format!("version={version}")));
+        return Err(gerr("bad_format", "unexpected ip version"));
     }
-
-    if !geo::load(&std::path::PathBuf::from(&tmp)) {
+    if !geo::load(&tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(gerr("load_failed", ""));
     }
 
-    let dst = data_dir.join("ip2region_v4.xdb");
+    let dst = data_dir.join(file_name);
     std::fs::copy(&tmp, &dst).map_err(|e| gerr("io", e))?;
     let _ = std::fs::remove_file(&tmp);
 
     if !geo::load(&dst) {
         return Err(gerr("bad_format", ""));
     }
-    let _ = downloaded_total;
     Ok(true)
 }
 
-/// Remove the stored GeoIP database from app data and unload it from memory.
+/// Download the latest ip2region v4 xdb.
 #[tauri::command]
-fn remove_geo_database(app: tauri::AppHandle) -> Result<(), String> {
+async fn download_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
+    const URLS: &[&str] = &[
+        "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v4.xdb",
+        "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v4.xdb",
+    ];
+    download_xdb(&app, URLS, "ip2region_v4.xdb", 4).await
+}
+
+/// Download the latest ip2region v6 xdb (for IPv6 geolocation).
+#[tauri::command]
+async fn download_geo_database_v6(app: tauri::AppHandle) -> Result<bool, String> {
+    const URLS: &[&str] = &[
+        "https://cdn.jsdelivr.net/gh/lionsoul2014/ip2region@master/data/ip2region_v6.xdb",
+        "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ip2region_v6.xdb",
+    ];
+    download_xdb(&app, URLS, "ip2region_v6.xdb", 6).await
+}
+
+/// Remove one GeoIP database (v4 or v6) from app data and unload it.
+#[tauri::command]
+fn remove_geo_database(app: tauri::AppHandle, which: String) -> Result<(), String> {
     let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
-    let path = data_dir.join("ip2region_v4.xdb");
+    let name = if which == "v6" { "ip2region_v6.xdb" } else { "ip2region_v4.xdb" };
+    let path = data_dir.join(name);
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| gerr("io", e))?;
     }
-    geo::unload();
+    geo::unload_one(if which == "v6" { 6 } else { 4 });
     Ok(())
 }
 
-/// Manually (re)load the GeoIP database from app data directory (no file dialog).
+/// Manually (re)load one GeoIP database from app data (no file dialog).
 #[tauri::command]
-fn load_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
+fn load_geo_database(app: tauri::AppHandle, which: String) -> Result<bool, String> {
     let data_dir = app.path().app_data_dir().map_err(|e| gerr("io", e))?;
-    let path = data_dir.join("ip2region_v4.xdb");
+    let name = if which == "v6" { "ip2region_v6.xdb" } else { "ip2region_v4.xdb" };
+    let path = data_dir.join(name);
     if !path.exists() {
         return Err(gerr("no_file", ""));
     }
@@ -342,22 +429,24 @@ fn load_geo_database(app: tauri::AppHandle) -> Result<bool, String> {
     }
 }
 
-/// GeoIP database info: whether loaded, whether file exists on disk, size and path.
+/// GeoIP database info for both v4 and v6 libraries.
 #[tauri::command]
 fn get_geo_info(app: tauri::AppHandle) -> serde_json::Value {
     let data_dir = app.path().app_data_dir().ok();
-    let path = data_dir.as_ref().map(|d| d.join("ip2region_v4.xdb"));
-    let file_exists = path.as_ref().map(|p| p.is_file()).unwrap_or(false);
-    let size = path
-        .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let info = |name: &str| -> serde_json::Value {
+        let path = data_dir.as_ref().map(|d| d.join(name));
+        let file_exists = path.as_ref().map(|p| p.is_file()).unwrap_or(false);
+        let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+        serde_json::json!({
+            "fileExists": file_exists,
+            "size": size,
+            "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        })
+    };
     serde_json::json!({
         "loaded": geo::is_loaded(),
-        "fileExists": file_exists,
-        "size": size,
-        "path": path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "v4": info("ip2region_v4.xdb"),
+        "v6": info("ip2region_v6.xdb"),
     })
 }
 
@@ -451,19 +540,29 @@ pub fn run() {
             let db_path = data_dir.join("netscope.db");
             let store = Store::open(db_path).expect("failed to open database");
 
+            // Load data retention setting and apply once at startup.
+            let retention = load_retention(app.handle());
+            if retention > 0 {
+                let cutoff = chrono::Utc::now().timestamp_millis() - retention * 24 * 3600 * 1000;
+                let _ = store.purge_before(cutoff);
+            }
+
             // Initialize offline GeoIP database: prefer next to the executable,
             // then app data directory.
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            let geo_candidates = vec![
+            let mut geo_candidates = vec![
                 exe_dir.clone().map(|d| d.join("ip2region_v4.xdb")),
                 Some(data_dir.join("ip2region_v4.xdb")),
             ];
+            for name in ["ip2region_v6.xdb"] {
+                geo_candidates.push(exe_dir.clone().map(|d| d.join(name)));
+                geo_candidates.push(Some(data_dir.join(name)));
+            }
             for candidate in geo_candidates.into_iter().flatten() {
                 if candidate.exists() {
                     geo::load(&candidate);
-                    break;
                 }
             }
 
@@ -478,14 +577,33 @@ pub fn run() {
                 eprintln!("[netscope] failed to start ETW: {}", e);
             }
 
+            // Recover domain names from the OS DNS resolver cache at startup.
+            dns_cache::refresh(&etw::dns_map());
+
             // Background ticker: emit realtime process list + persist samples
             let resolver_for_tick = Arc::new(ProcResolver::new());
             let resolver_tick = resolver_for_tick.clone();
             std::thread::spawn(move || {
                 let mut last_tx: std::collections::HashMap<u32, (u64, u64)> =
                     std::collections::HashMap::new();
+                let mut ticks = 0u64;
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(2));
+                    ticks += 1;
+                    // Refresh DNS cache every 30s to recover cached resolutions.
+                    if ticks % 15 == 1 {
+                        dns_cache::refresh(&etw::dns_map());
+                    }
+                    // Purge expired samples once per hour (1800 ticks).
+                    if ticks % 1800 == 0 {
+                        let days = RETENTION_DAYS.load(Ordering::Relaxed);
+                        if days > 0 {
+                            if let Some(st) = handle.try_state::<AppState>() {
+                                let cutoff = chrono::Utc::now().timestamp_millis() - days * 24 * 3600 * 1000;
+                                let _ = st.store.purge_before(cutoff);
+                            }
+                        }
+                    }
                     let views = build_views(&resolver_tick);
                     let _ = handle.emit("traffic-update", &views);
 
@@ -513,6 +631,9 @@ pub fn run() {
             get_etw_status,
             get_totals,
             get_traffic_series,
+            get_process_series,
+            get_retention_days,
+            set_retention_days,
             get_totals_range,
             get_process_icon,
             block_process,
@@ -524,6 +645,7 @@ pub fn run() {
             get_geo_status,
             import_geo_database,
             download_geo_database,
+            download_geo_database_v6,
             remove_geo_database,
             load_geo_database,
             get_geo_info

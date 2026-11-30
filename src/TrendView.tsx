@@ -10,7 +10,7 @@ import { useTheme } from "./theme";
 
 export type TrafficPoint = { t: number; up: number; down: number };
 
-export default function TrendView({ points, bucketMs }: { points: TrafficPoint[]; bucketMs: number }) {
+export default function TrendView({ points, bucketMs, title }: { points: TrafficPoint[]; bucketMs: number; title?: string }) {
   const { t } = useI18n();
   const { theme } = useTheme();
   const ref = useRef<HTMLDivElement>(null);
@@ -102,7 +102,7 @@ export default function TrendView({ points, bucketMs }: { points: TrafficPoint[]
 
   return (
     <div className="trend-card">
-      <div className="trend-title">{t.trend}</div>
+      <div className="trend-title">{title ?? t.trend}</div>
       <div ref={ref} className="trend-chart" />
       {points.length === 0 && <div className="viz-empty">{t.noHistory}</div>}
     </div>

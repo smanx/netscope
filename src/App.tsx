@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import SankeyView from "./SankeyView";
@@ -32,22 +32,41 @@ function App() {
   const [series, setSeries] = useState<TrafficPoint[]>([]);
   const [bucketMs, setBucketMs] = useState<number>(5 * 60 * 1000);
   const [rangeTotals, setRangeTotals] = useState<{ pid: number; name: string; up: number; down: number }[]>([]);
+  const [speed, setSpeed] = useState<{ up: number; down: number }>({ up: 0, down: 0 });
+  const [search, setSearch] = useState("");
+  const speedRef = useRef<{ tx: number; rx: number; ts: number } | null>(null);
+
+  const applyProcs = (data: Proc[]) => {
+    // Compute real-time speed from cumulative totals between snapshots.
+    const tx = data.reduce((a, p) => a + p.tx, 0);
+    const rx = data.reduce((a, p) => a + p.rx, 0);
+    const now = Date.now();
+    const prev = speedRef.current;
+    if (prev) {
+      const dt = (now - prev.ts) / 1000;
+      if (dt > 0.1) {
+        setSpeed({
+          up: Math.max(0, (tx - prev.tx) / dt),
+          down: Math.max(0, (rx - prev.rx) / dt),
+        });
+      }
+    }
+    speedRef.current = { tx, rx, ts: now };
+    setProcs(data);
+    setConnected(true);
+  };
 
   useEffect(() => {
     const refresh = () => {
       invoke<Proc[]>("get_processes")
-        .then((data) => {
-          setProcs(data);
-          setConnected(true);
-        })
+        .then((data) => applyProcs(data))
         .catch((e) => console.error("get_processes failed:", e));
       invoke<EtwStatus>("get_etw_status").then(setStatus).catch(() => {});
     };
     refresh();
 
     const unlistenPromise = listen<Proc[]>("traffic-update", (e) => {
-      setProcs(e.payload);
-      setConnected(true);
+      applyProcs(e.payload);
     });
 
     const timer = setInterval(refresh, 2000);
@@ -85,7 +104,8 @@ function App() {
   const connCount = useMemo(() => procs.reduce((a, p) => a + p.remotes.length, 0), [procs]);
 
   const sortedProcs = useMemo(() => {
-    const arr = [...procs];
+    const q = search.trim().toLowerCase();
+    const arr = procs.filter((p) => !q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q));
     const val = (p: Proc): number | string => {
       switch (sortKey) {
         case "name": return p.name.toLowerCase();
@@ -107,7 +127,7 @@ function App() {
       return sortAsc ? cmp : -cmp;
     });
     return arr;
-  }, [procs, sortKey, sortAsc]);
+  }, [procs, sortKey, sortAsc, search]);
 
   return (
     <div className="app">
@@ -155,6 +175,15 @@ function App() {
         {view === "detail" && (
           <aside className="sidebar">
             <div className="side-title">{t.processes(procs.length)}</div>
+            <div className="search-box">
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t.searchProc}
+                aria-label={t.searchProc}
+              />
+            </div>
             <div className="sort-bar">
               <span className="sort-label">{t.sortBy}</span>
               {([
@@ -192,6 +221,9 @@ function App() {
                   </span>
                 </button>
               ))}
+              {procs.length > 0 && sortedProcs.length === 0 && (
+                <div className="empty">{t.noMatch}</div>
+              )}
               {procs.length === 0 && (
                 <div className="empty">{t.waiting}{!connected && ` (${t.connecting})`}</div>
               )}
@@ -210,6 +242,14 @@ function App() {
               <div className="summary-value down">{human(totalRx)}</div>
             </div>
             <div className="summary-card">
+              <div className="summary-label">{t.speedUp}</div>
+              <div className="summary-value up">{human(speed.up)}/s</div>
+            </div>
+            <div className="summary-card">
+              <div className="summary-label">{t.speedDown}</div>
+              <div className="summary-value down">{human(speed.down)}/s</div>
+            </div>
+            <div className="summary-card">
               <div className="summary-label">{t.connections}</div>
               <div className="summary-value">{connCount}</div>
             </div>
@@ -222,7 +262,7 @@ function App() {
           {view === "detail" && <TrendView points={series} bucketMs={bucketMs} />}
 
           {view === "detail" && (
-            selectedProc ? <Detail proc={selectedProc} /> : (
+            selectedProc ? <Detail proc={selectedProc} hours={hours} /> : (
               <div className="hint">
                 {t.selectHint}
                 <div className="hint-sub">{t.dataSource}</div>
@@ -241,17 +281,27 @@ function App() {
 
 type ConnSortKey = "name" | "state" | "time" | "location" | "upload" | "download" | "total";
 
-function Detail({ proc }: { proc: Proc }) {
+function Detail({ proc, hours }: { proc: Proc; hours: number }) {
   const { t } = useI18n();
   const [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [procSeries, setProcSeries] = useState<TrafficPoint[]>([]);
+  const [procBucket, setProcBucket] = useState<number>(5 * 60 * 1000);
   const [connSort, setConnSort] = useState<{ key: ConnSortKey; asc: boolean }>({
     key: "total",
     asc: false,
   });
+  const [connSearch, setConnSearch] = useState("");
 
   const sortedRemotes = useMemo(() => {
-    const arr = [...proc.remotes];
+    const q = connSearch.trim().toLowerCase();
+    let arr = proc.remotes.filter((r) =>
+      !q ||
+      (r.domain ?? "").toLowerCase().includes(q) ||
+      r.ip.toLowerCase().includes(q) ||
+      (r.location ?? "").toLowerCase().includes(q)
+    );
+    arr = [...arr];
     const val = (r: (typeof proc.remotes)[number]): string | number => {
       switch (connSort.key) {
         case "name": return (r.domain ?? r.ip).toLowerCase();
@@ -275,7 +325,7 @@ function Detail({ proc }: { proc: Proc }) {
       return connSort.asc ? cmp : -cmp;
     });
     return arr;
-  }, [proc.remotes, connSort]);
+  }, [proc.remotes, connSort, connSearch]);
 
   const clickSort = (key: ConnSortKey) => {
     setConnSort((s) =>
@@ -349,6 +399,18 @@ function Detail({ proc }: { proc: Proc }) {
     return () => { active = false; };
   }, [proc.path]);
 
+  useEffect(() => {
+    let active = true;
+    invoke<{ points: TrafficPoint[]; bucketMs: number }>("get_process_series", { pid: proc.pid, hours })
+      .then((data) => {
+        if (!active) return;
+        setProcSeries(data.points);
+        setProcBucket(data.bucketMs);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [proc.pid, hours]);
+
   const toggleBlock = async () => {
     if (!proc.path || busy) return;
     if (!blocked && !window.confirm(t.blockConfirm(proc.name))) return;
@@ -398,9 +460,18 @@ function Detail({ proc }: { proc: Proc }) {
           <div className="stat-value">{proc.remotes.length}</div>
         </div>
       </div>
+      <TrendView points={procSeries} bucketMs={procBucket} title={t.procTrend} />
       <div className="section-title">
         {t.connDetail}
         <span className="sort-hint"> · {t.sortHint}</span>
+        <input
+          className="conn-search"
+          type="text"
+          value={connSearch}
+          onChange={(e) => setConnSearch(e.target.value)}
+          placeholder={t.searchConn}
+          aria-label={t.searchConn}
+        />
       </div>
       <div className="conn-table">
         <div className="conn-row conn-header">
@@ -442,6 +513,7 @@ function Detail({ proc }: { proc: Proc }) {
             <span className="conn-total">{human(r.tx + r.rx)}</span>
           </div>
         ))}
+        {proc.remotes.length > 0 && sortedRemotes.length === 0 && <div className="empty">{t.noMatch}</div>}
         {proc.remotes.length === 0 && <div className="empty">{t.noConn}</div>}
       </div>
     </div>

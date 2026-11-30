@@ -179,6 +179,32 @@ impl Store {
         Ok(out)
     }
 
+    /// Aggregate traffic samples for a single PID into time buckets.
+    pub fn series_pid(&self, pid: u32, since_ms: i64, bucket_ms: i64) -> Result<Vec<(i64, i64, i64)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT (ts / ?3) * ?3 AS bucket,
+                        COALESCE(SUM(bytes_up_delta),0) AS up,
+                        COALESCE(SUM(bytes_down_delta),0) AS down
+                 FROM traffic_sample
+                 WHERE ts >= ?1 AND pid = ?2
+                 GROUP BY bucket
+                 ORDER BY bucket",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![since_ms, pid as i64, bucket_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     /// Per-process totals within a time range (for time-range totals).
     pub fn totals_range(&self, from_ms: i64, to_ms: i64) -> Result<Vec<(u32, String, i64, i64)>, String> {
         let conn = self.conn.lock().unwrap();

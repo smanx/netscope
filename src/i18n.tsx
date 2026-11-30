@@ -117,6 +117,19 @@ const dict: Record<Lang, Dict> = {
     startupSection: "启动选项",
     autoStart: "开机自启动",
     autoStartDesc: "登录 Windows 后自动运行 NetScope",
+    speedUp: "上行速度",
+    speedDown: "下行速度",
+    searchProc: "搜索进程…",
+    searchConn: "搜索域名/IP/归属地…",
+    noMatch: "无匹配结果",
+    procTrend: "本进程流量趋势",
+    retentionSection: "数据保留",
+    retentionDesc: "自动清理超过指定天数的历史流量明细。",
+    retentionDays: "保留天数",
+    retentionForever: "永久保留",
+    retentionSet: "设置",
+    retentionSaved: "已保存",
+    retentionDaysUnit: "天",
   },
   en: {
     appTitle: "Application Network Activity",
@@ -232,6 +245,19 @@ const dict: Record<Lang, Dict> = {
     startupSection: "Startup",
     autoStart: "Start on Windows login",
     autoStartDesc: "Run NetScope automatically after you log in",
+    speedUp: "Upload speed",
+    speedDown: "Download speed",
+    searchProc: "Search processes…",
+    searchConn: "Search domain / IP / location…",
+    noMatch: "No matches",
+    procTrend: "Process traffic trend",
+    retentionSection: "Data Retention",
+    retentionDesc: "Automatically purge traffic history older than the chosen number of days.",
+    retentionDays: "Keep for",
+    retentionForever: "Forever",
+    retentionSet: "Apply",
+    retentionSaved: "Saved",
+    retentionDaysUnit: "days",
   },
 };
 
@@ -349,6 +375,19 @@ export type Dict = {
   startupSection: string;
   autoStart: string;
   autoStartDesc: string;
+  speedUp: string;
+  speedDown: string;
+  searchProc: string;
+  searchConn: string;
+  noMatch: string;
+  procTrend: string;
+  retentionSection: string;
+  retentionDesc: string;
+  retentionDays: string;
+  retentionForever: string;
+  retentionSet: string;
+  retentionSaved: string;
+  retentionDaysUnit: string;
 };
 
 type Ctx = { lang: Lang; setLang: (l: Lang) => void; t: Dict };
