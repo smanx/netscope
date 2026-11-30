@@ -201,6 +201,10 @@ body {
 }
 .proc-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proc-bytes { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.proc-metrics { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: 0 0 auto; }
+.proc-speed { font-size: 10px; font-family: Consolas, monospace; line-height: 1.35; }
+.proc-speed .speed-up { display: block; color: var(--up); }
+.proc-speed .speed-down { display: block; color: var(--down); }
 .main { flex: 1; padding: 24px; overflow-y: auto; }
 .main-full { padding: 24px 32px; }
 .viz-container {

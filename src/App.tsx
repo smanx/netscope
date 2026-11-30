@@ -33,25 +33,50 @@ function App() {
   const [bucketMs, setBucketMs] = useState<number>(5 * 60 * 1000);
   const [rangeTotals, setRangeTotals] = useState<{ pid: number; name: string; up: number; down: number }[]>([]);
   const [speed, setSpeed] = useState<{ up: number; down: number }>({ up: 0, down: 0 });
+  const [procSpeeds, setProcSpeeds] = useState<Map<number, { up: number; down: number }>>(new Map());
   const [search, setSearch] = useState("");
-  const speedRef = useRef<{ tx: number; rx: number; ts: number } | null>(null);
+  // Per-PID previous cumulative totals + last computed speed.
+  const speedRef = useRef<Map<number, { tx: number; rx: number; ts: number }>>(new Map());
+  const speedValuesRef = useRef<Map<number, { up: number; down: number }>>(new Map());
 
   const applyProcs = (data: Proc[]) => {
-    // Compute real-time speed from cumulative totals between snapshots.
-    const tx = data.reduce((a, p) => a + p.tx, 0);
-    const rx = data.reduce((a, p) => a + p.rx, 0);
+    // Compute per-process speed from cumulative totals between snapshots.
+    // traffic-update events and the 2s poll arrive close together, so only
+    // recompute when the elapsed time is large enough; otherwise keep the
+    // previous speed to avoid flicker to zero.
     const now = Date.now();
-    const prev = speedRef.current;
-    if (prev) {
-      const dt = (now - prev.ts) / 1000;
-      if (dt > 0.1) {
-        setSpeed({
-          up: Math.max(0, (tx - prev.tx) / dt),
-          down: Math.max(0, (rx - prev.rx) / dt),
-        });
+    const refs = speedRef.current;
+    const values = speedValuesRef.current;
+    const next = new Map<number, { up: number; down: number }>();
+    let totalUp = 0;
+    let totalDown = 0;
+    for (const p of data) {
+      const prev = refs.get(p.pid);
+      let speed = values.get(p.pid) ?? { up: 0, down: 0 };
+      if (prev) {
+        const dt = (now - prev.ts) / 1000;
+        if (dt >= 0.5) {
+          speed = {
+            up: Math.max(0, (p.tx - prev.tx) / dt),
+            down: Math.max(0, (p.rx - prev.rx) / dt),
+          };
+          refs.set(p.pid, { tx: p.tx, rx: p.rx, ts: now });
+        }
+      } else {
+        refs.set(p.pid, { tx: p.tx, rx: p.rx, ts: now });
       }
+      values.set(p.pid, speed);
+      next.set(p.pid, speed);
+      totalUp += speed.up;
+      totalDown += speed.down;
     }
-    speedRef.current = { tx, rx, ts: now };
+    // Drop stale PIDs that no longer appear.
+    const live = new Set(data.map((p) => p.pid));
+    for (const pid of refs.keys()) {
+      if (!live.has(pid)) { refs.delete(pid); values.delete(pid); }
+    }
+    setProcSpeeds(next);
+    setSpeed({ up: totalUp, down: totalDown });
     setProcs(data);
     setConnected(true);
   };
@@ -214,10 +239,16 @@ function App() {
                 >
                   <ProcIcon name={p.name} path={p.path} />
                   <span className="proc-name" title={p.path || p.name}>{p.name}</span>
-                  <span className="proc-bytes">
-                    {sortKey === "download" ? human(p.rx)
-                      : sortKey === "upload" ? human(p.tx)
-                      : human(p.tx + p.rx)}
+                  <span className="proc-metrics">
+                    <span className="proc-bytes">
+                      {sortKey === "download" ? human(p.rx)
+                        : sortKey === "upload" ? human(p.tx)
+                        : human(p.tx + p.rx)}
+                    </span>
+                    <span className="proc-speed">
+                      <span className="speed-up">↑{human(procSpeeds.get(p.pid)?.up ?? 0)}/s</span>
+                      <span className="speed-down">↓{human(procSpeeds.get(p.pid)?.down ?? 0)}/s</span>
+                    </span>
                   </span>
                 </button>
               ))}
@@ -262,7 +293,7 @@ function App() {
           {view === "detail" && <TrendView points={series} bucketMs={bucketMs} />}
 
           {view === "detail" && (
-            selectedProc ? <Detail proc={selectedProc} hours={hours} /> : (
+            selectedProc ? <Detail proc={selectedProc} hours={hours} speed={procSpeeds.get(selectedProc.pid) ?? { up: 0, down: 0 }} /> : (
               <div className="hint">
                 {t.selectHint}
                 <div className="hint-sub">{t.dataSource}</div>
@@ -281,7 +312,7 @@ function App() {
 
 type ConnSortKey = "name" | "state" | "time" | "location" | "upload" | "download" | "total";
 
-function Detail({ proc, hours }: { proc: Proc; hours: number }) {
+function Detail({ proc, hours, speed }: { proc: Proc; hours: number; speed: { up: number; down: number } }) {
   const { t } = useI18n();
   const [blocked, setBlocked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -454,6 +485,14 @@ function Detail({ proc, hours }: { proc: Proc; hours: number }) {
         <div className="stat">
           <div className="stat-label">{t.downData}</div>
           <div className="stat-value down">{human(proc.rx)}</div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">{t.speedUp}</div>
+          <div className="stat-value up">{human(speed.up)}/s</div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">{t.speedDown}</div>
+          <div className="stat-value down">{human(speed.down)}/s</div>
         </div>
         <div className="stat">
           <div className="stat-label">{t.connections}</div>
