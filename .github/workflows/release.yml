@@ -1,0 +1,80 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'          # 例如 v0.1.0 -> 正式发布
+  workflow_dispatch:  # 手动触发 -> 预发布 (prerelease)
+
+permissions:
+  contents: write     # 创建 Release / 上传资产
+
+jobs:
+  build:
+    # NSIS 是 Windows 安装包，使用 windows runner
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri'
+
+      # 判断发布类型：tag 推送 = 正式版；手动触发 = 预发布
+      - name: Determine release type
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            echo "prerelease=false" >> $GITHUB_OUTPUT
+            echo "name=NetScope v${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+          else
+            echo "prerelease=true" >> $GITHUB_OUTPUT
+            echo "name=NetScope 预构建 #${GITHUB_RUN_NUMBER}" >> $GITHUB_OUTPUT
+            echo "tag=pre-${GITHUB_REF_NAME}-${GITHUB_RUN_NUMBER}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: ${{ steps.meta.outputs.name }}
+          releaseBody: |
+            ## NetScope 应用网络行为分析
+
+            Windows 进程网络监控工具，基于 Kernel-Network ETW + Tauri。
+
+            ### 下载
+            - `*-setup.exe`：NSIS 安装包（约 3MB）
+
+            ### 首次使用
+            安装包**不含 IP 归属地库**。安装后在「设置 → 归属地数据库」中：
+            1. 点「安装更新」从默认源自动下载，或
+            2. 点「手动更新」选择本地 `ip2region_v4.xdb`
+
+            ### 主要功能
+            - 进程级流量监控（服务器、连接数、上下行字节）
+            - 域名关联、归属地（城市级）、连接状态与协议类型
+            - 流量流向分组图、连接地图
+            - 中英文切换、深浅主题、防火墙阻断
+          releaseDraft: false
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          uploadUpdaterJson: false          # 未配置 updater，无需生成 latest.json
+          uploadUpdaterSignatures: false    # 无需更新签名
